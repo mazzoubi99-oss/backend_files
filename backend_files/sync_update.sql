@@ -14,5 +14,6 @@ CREATE TABLE IF NOT EXISTS task_queue (
     ip_address INET
 );
 ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS old_data JSONB;
+CREATE INDEX IF NOT EXISTS idx_task_queue_old_data ON task_queue USING GIN (old_data);
 CREATE INDEX IF NOT EXISTS idx_task_queue_branch_cursor ON task_queue (m_id, p_id, id);
 COMMIT;
