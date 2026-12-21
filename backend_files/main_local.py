@@ -1541,6 +1541,49 @@ def get_printers():
     return printers_info
 
 
+_task_queue_ready = False
+
+
+def _ensure_task_queue():
+    """Create task_queue once per process, outside the caller's transaction.
+
+    CREATE INDEX IF NOT EXISTS takes a SHARE lock even when the index exists. Run
+    inside a write transaction before the queue lock, two writers deadlock.
+    """
+    global _task_queue_ready
+    if _task_queue_ready:
+        return
+    from contextlib import closing
+    with closing(psycopg2.connect(**DB_CONFIG)) as ddl:
+        ddl.autocommit = True
+        with ddl.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS task_queue (
+                    id BIGINT PRIMARY KEY,
+                    actiontype TEXT NOT NULL,
+                    collection TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    data JSONB,
+                    old_data JSONB,
+                    createdat TIMESTAMP NOT NULL,
+                    issynced BOOLEAN DEFAULT FALSE,
+                    m_id TEXT,
+                    p_id TEXT,
+                    user_id TEXT,
+                    ip_address INET
+                );
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_task_queue_old_data
+                ON task_queue USING GIN (old_data);
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_task_queue_branch_cursor
+                ON task_queue (m_id, p_id, id);
+            """)
+    _task_queue_ready = True
+
+
 def add_to_queue(conn,
     collection_path: str,
     doc_id: str,
@@ -1559,33 +1602,14 @@ def add_to_queue(conn,
     branch_id = scope.get("p_id") or scope.get("posId")
     if collection_path == "POS_settings":
         branch_id = branch_id or doc_id
+    if not manager_id or not branch_id:
+        # sync_queue serves rows by m_id and p_id, so this change reaches no branch.
+        logger.warning("task_queue row without scope: %s/%s %s (m_id=%r, p_id=%r)",
+                       collection_path, doc_id, action_type, manager_id, branch_id)
+
+    _ensure_task_queue()
 
     with conn.cursor() as cur:
-
-        # تحديث إنشاء الجدول ليشمل الأعمدة الجديدة
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS task_queue (
-                id BIGINT PRIMARY KEY,
-                actiontype TEXT NOT NULL,
-                collection TEXT NOT NULL,
-                doc_id TEXT NOT NULL,
-                data JSONB,
-                old_data JSONB,
-                createdat TIMESTAMP NOT NULL,
-                issynced BOOLEAN DEFAULT FALSE,
-                m_id TEXT,
-                p_id TEXT,
-                user_id TEXT,
-                ip_address INET
-            );
-        """)
-
-        # Index جديد للـ old_data لو بدك
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_task_queue_old_data
-            ON task_queue USING GIN (old_data);
-        """)
-
         task_id = next_queue_id(cur, int(datetime.now().timestamp() * 1000))
 
         cur.execute(
