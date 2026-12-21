@@ -253,13 +253,14 @@ async def set_document(collection_path: str, payload: dict, _user: dict = Depend
         doc_data = payload.get("data", {})
         merge = payload.get("merge", False)
         from_sync = payload.get("from_sync", False)
-        with get_connection() as conn:
-            with conn.cursor() as cur:
+        with closing(get_connection()) as conn:
+            conn.autocommit = False
+            with conn, conn.cursor() as cur:
                 ensure_table(cur, collection_path)
                 
                 if merge:
                     cur.execute(
-                        sql.SQL("SELECT data FROM {} WHERE id = %s").format(sql.Identifier(collection_path)),
+                        sql.SQL("SELECT data FROM {} WHERE id = %s FOR UPDATE").format(sql.Identifier(collection_path)),
                         (doc_id,)
                     )
                     existing = cur.fetchone()
@@ -284,8 +285,9 @@ async def set_document(collection_path: str, payload: dict, _user: dict = Depend
                     """).format(sql.Identifier(collection_path))
                     cur.execute(query, (doc_id, Json(doc_data)))
         
-        if not from_sync:
-            await add_to_queue(collection_path, doc_id, "set", doc_data)
+                if not from_sync:
+                    add_to_queue(conn, collection_path, doc_id, "set",
+                                 merged_data if merge and existing and existing[0] else doc_data)
         await notify_websockets(collection_path, "update", {"docId": doc_id, "type": "set", "data": doc_data})
         return {"status": "success", "id": doc_id}
     except Exception as e:
@@ -368,8 +370,8 @@ async def update_document(collection_path: str, payload: dict, _user: dict = Dep
                 """).format(sql.Identifier(collection_path))
                 cur.execute(query, (doc_id, Json(result_data)))
         
-        if not from_sync:
-            await add_to_queue(collection_path, doc_id, "update", result_data if collection_path in SHARED_SYNC_COLLECTIONS else update_data, old_data_copy)
+                if not from_sync:
+                    add_to_queue(conn, collection_path, doc_id, "update", result_data if collection_path in SHARED_SYNC_COLLECTIONS else update_data, old_data_copy)
         await notify_websockets(collection_path, "update", {"docId": doc_id, "type": "update", "data": update_data})
         return {"status": "success", "modified_count": 1}
         
@@ -418,8 +420,8 @@ async def delete_document(collection_path: str, payload: dict, _user: dict = Dep
                     ):
                         raise HTTPException(status_code=409, detail="سند التحويل غير متاح للحذف.")
                 cur.execute(sql.SQL("DELETE FROM {} WHERE id = %s").format(table), (doc_id,))
-        if not from_sync:
-            await add_to_queue(collection_path, doc_id, "delete", result["data"] if result else None)
+                if not from_sync:
+                    add_to_queue(conn, collection_path, doc_id, "delete", result["data"] if result else None)
         await notify_websockets(collection_path, "update", {"docId": doc_id, "type": "delete"})
         return {"status": "success", "deleted_count": 1}
     except HTTPException:
@@ -822,7 +824,7 @@ async def notify_websockets(collection_path: str, message_type: str, data: dict)
             if not websocket_connections[doc_connection_key]:
                 del websocket_connections[doc_connection_key]
 
-async def add_to_queue(
+def add_to_queue(conn,
     collection_path: str,
     doc_id: str,
     action_type: str,
@@ -841,62 +843,54 @@ async def add_to_queue(
     if collection_path == "POS_settings":
         branch_id = branch_id or doc_id
 
-    try:
-        with get_connection() as conn:
-            conn.autocommit = False
-            with conn.cursor() as cur:
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS task_queue (
-                        id BIGINT PRIMARY KEY,
-                        actiontype TEXT NOT NULL,
-                        collection TEXT NOT NULL,
-                        doc_id TEXT NOT NULL,
-                        data JSONB,
-                        old_data JSONB,
-                        createdat TIMESTAMP NOT NULL,
-                        issynced BOOLEAN DEFAULT FALSE,
-                        m_id TEXT,
-                        p_id TEXT,
-                        user_id TEXT,
-                        ip_address INET
-                    );
-                """)
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS task_queue (
+                id BIGINT PRIMARY KEY,
+                actiontype TEXT NOT NULL,
+                collection TEXT NOT NULL,
+                doc_id TEXT NOT NULL,
+                data JSONB,
+                old_data JSONB,
+                createdat TIMESTAMP NOT NULL,
+                issynced BOOLEAN DEFAULT FALSE,
+                m_id TEXT,
+                p_id TEXT,
+                user_id TEXT,
+                ip_address INET
+            );
+        """)
 
-                cur.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_task_queue_old_data
-                    ON task_queue USING GIN (old_data);
-                """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_task_queue_old_data
+            ON task_queue USING GIN (old_data);
+        """)
 
-                task_id = next_queue_id(cur, int(datetime.now().timestamp() * 1000))
+        task_id = next_queue_id(cur, int(datetime.now().timestamp() * 1000))
 
-                cur.execute(
-                    """
-                    INSERT INTO task_queue (
-                        id, actiontype, collection, doc_id, data, old_data,
-                        createdat, issynced, m_id, p_id, user_id, ip_address
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        task_id,
-                        action_type,
-                        collection_path,
-                        doc_id,
-                        json.dumps(data) if data is not None else None,
-                        json.dumps(old_data) if old_data is not None else None,
-                        datetime.now(),
-                        False,
-                        manager_id,
-                        branch_id,
-                        user_id,
-                        ip_address
-                    )
-                )
-
-            conn.commit()
-
-    except Exception as e:
-        logger.error(f"Error adding to task_queue (Postgres): {e}")
+        cur.execute(
+            """
+            INSERT INTO task_queue (
+                id, actiontype, collection, doc_id, data, old_data,
+                createdat, issynced, m_id, p_id, user_id, ip_address
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                task_id,
+                action_type,
+                collection_path,
+                doc_id,
+                json.dumps(data) if data is not None else None,
+                json.dumps(old_data) if old_data is not None else None,
+                datetime.now(),
+                False,
+                manager_id,
+                branch_id,
+                user_id,
+                ip_address
+            )
+        )
 
 
 
