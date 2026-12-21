@@ -5621,6 +5621,88 @@ CREATE TABLE IF NOT EXISTS public.shared_sync_receipts (
     envelope jsonb NOT NULL, PRIMARY KEY (manager_id, branch_id, task_id)
 );
 
+-- Warehouse documents may have moved on at the destination (a sale, or another
+-- edit) between two synchronisations. Apply only what the source changed.
+CREATE OR REPLACE FUNCTION public.warehouse_lots_balance(lots jsonb)
+RETURNS numeric LANGUAGE sql IMMUTABLE AS $$
+    SELECT COALESCE(SUM(COALESCE(NULLIF(lot->>'count', ''), '0')::numeric), 0)
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(lots) = 'array' THEN lots ELSE '[]'::jsonb END) AS lot;
+$$;
+
+CREATE OR REPLACE FUNCTION public.merge_warehouse_document(
+    collection_name text, current_doc jsonb, incoming jsonb, previous jsonb
+) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+    saved jsonb := current_doc;
+    field text;
+    value jsonb;
+    lots jsonb;
+    delta numeric;
+    pending numeric;
+    available numeric;
+    balance numeric;
+    lot jsonb;
+    kept jsonb := '[]';
+BEGIN
+    -- An approved voucher never returns to a draft through a late change.
+    IF collection_name = 'StockVouchers' AND current_doc->>'approved' = 'true'
+       AND COALESCE(incoming->>'approved', '') <> 'true' THEN
+        RETURN current_doc;
+    END IF;
+    FOR field, value IN SELECT key, entry FROM jsonb_each(incoming) AS entries(key, entry) LOOP
+        IF previous IS NOT NULL AND previous->field IS NOT DISTINCT FROM value THEN
+            CONTINUE;
+        END IF;
+        IF collection_name <> 'Categories' OR field <> 'entryVouchers' THEN
+            saved := jsonb_set(saved, ARRAY[field], value);
+            CONTINUE;
+        END IF;
+        lots := CASE WHEN jsonb_typeof(current_doc->field) = 'array' THEN current_doc->field ELSE '[]'::jsonb END;
+        IF previous IS NULL OR lots = COALESCE(NULLIF(previous->field, 'null'), '[]') THEN
+            saved := jsonb_set(saved, ARRAY[field], value);
+            CONTINUE;
+        END IF;
+        delta := warehouse_lots_balance(value) - warehouse_lots_balance(previous->field);
+        balance := warehouse_lots_balance(lots);
+        IF delta = 0 THEN
+            CONTINUE;
+        ELSIF delta > 0 THEN
+            -- The newest source lot carries the price and expiry of the addition.
+            lot := COALESCE(value->-1, '{}');
+            IF balance < 0 THEN
+                lots := '[]';
+                delta := balance + delta;
+            END IF;
+            IF delta <> 0 THEN
+                lots := lots || jsonb_build_array(lot || jsonb_build_object('count', delta));
+            END IF;
+        ELSE
+            pending := -delta;
+            FOR lot IN SELECT entry FROM jsonb_array_elements(lots) AS entries(entry) LOOP
+                available := GREATEST(COALESCE(NULLIF(lot->>'count', ''), '0')::numeric, 0);
+                IF pending > 0 AND available > 0 THEN
+                    IF available <= pending THEN
+                        pending := pending - available;
+                        CONTINUE;
+                    END IF;
+                    lot := jsonb_set(lot, '{count}', to_jsonb(available - pending));
+                    pending := 0;
+                END IF;
+                kept := kept || jsonb_build_array(lot);
+            END LOOP;
+            IF pending > 0 THEN
+                lot := COALESCE(lots->-1, '{}');
+                kept := jsonb_build_array(lot || jsonb_build_object(
+                    'count', warehouse_lots_balance(kept) - pending));
+            END IF;
+            lots := kept;
+        END IF;
+        saved := jsonb_set(saved, ARRAY[field], lots);
+    END LOOP;
+    RETURN saved;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION apply_shared_sync_document(change jsonb)
 RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE
@@ -5716,6 +5798,9 @@ BEGIN
     ELSIF current_doc IS NOT DISTINCT FROM incoming
           OR current_doc IS NOT DISTINCT FROM previous THEN
         saved := incoming;
+    ELSIF collection_name IN ('Categories','StockVouchers','CategoryTransAction','Stocks','WarehouseStockCounts','WarehouseProductions') THEN
+        saved := CASE WHEN current_doc IS NULL THEN incoming
+                      ELSE merge_warehouse_document(collection_name, current_doc, incoming, previous) END;
     ELSE
         RETURN jsonb_build_object('status','conflict','detail','Document needs reconciliation with its original snapshot');
     END IF;
