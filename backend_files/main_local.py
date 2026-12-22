@@ -3759,11 +3759,23 @@ class StockCountApproval(StockCountPreview):
     user_name: str = ""
 
 
+def _is_store_admin(cur, request, permissions):
+    """An admin works in every branch of their own store, not only the home one."""
+    if (not permissions or permissions.get("admin") is not True
+            or not request.manager_id or permissions.get("m_id") != request.manager_id):
+        return False
+    if permissions.get("p_id") == request.branch_id:
+        return True
+    cur.execute(
+        'SELECT 1 FROM "PointOfSales" WHERE id = %s AND data->>\'posAdminManagerId\' = %s',
+        (request.branch_id, request.manager_id),
+    )
+    return cur.fetchone() is not None
+
+
 def _require_branch_admin(cur, request):
     permissions = _lock(cur, "UsersPermissions", request.user_id)
-    if not permissions or permissions.get("admin") is not True or (
-        permissions.get("m_id"), permissions.get("p_id")
-    ) != (request.manager_id, request.branch_id):
+    if not _is_store_admin(cur, request, permissions):
         raise HTTPException(status_code=403, detail="هذه العملية متاحة لمدير الفرع.")
 
 
@@ -4898,7 +4910,7 @@ def _user_permissions(cur, request):
     employee = _lock(cur, "PosEmps", request.user_id) or {}
     if (employee.get("posManagerId"), employee.get("pointOfSaleId")) == scope:
         return permissions
-    return {}
+    return permissions if _is_store_admin(cur, request, permissions) else {}
 
 
 def _text(value, limit, title):
@@ -5417,9 +5429,16 @@ def install_warehouse_transfer(app, get_connection, ensure_table, notify_websock
     principal_dependency = Depends(authenticate or local_principal)
 
     def check_scope(request, principal):
-        if principal is not None and (
-            principal.get("m_id"), principal.get("p_id"), principal.get("sub")
-        ) != (request.manager_id, request.branch_id, request.user_id):
+        if principal is None:
+            return
+        allowed = (principal.get("m_id"), principal.get("sub")) == (request.manager_id, request.user_id)
+        if allowed and principal.get("p_id") != request.branch_id:
+            with get_connection() as conn:
+                conn.autocommit = False
+                with conn, conn.cursor() as cur:
+                    permissions = _lock(cur, "UsersPermissions", request.user_id)
+                    allowed = _is_store_admin(cur, request, permissions)
+        if not allowed:
             raise HTTPException(status_code=403, detail="الطلب خارج نطاق المستخدم.")
 
     @app.post("/api/warehouse/save_exchange")
