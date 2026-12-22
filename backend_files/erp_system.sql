@@ -5778,7 +5778,10 @@ BEGIN
             RETURN jsonb_build_object('status','conflict','detail','Document changed since deletion');
         END IF;
         saved := NULL;
-    ELSIF collection_name = 'POS_settings' AND current_doc IS NOT NULL THEN
+    ELSIF collection_name = 'POS_settings' AND current_doc IS NULL THEN
+        -- The first change of a branch whose settings never reached this database.
+        saved := COALESCE(previous, '{}') || incoming;
+    ELSIF collection_name = 'POS_settings' THEN
         saved := current_doc;
         FOR field, value IN SELECT key, entry FROM jsonb_each(incoming) AS entries(key, entry) LOOP
             IF field = ANY(counters) THEN
