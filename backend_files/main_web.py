@@ -1027,6 +1027,12 @@ class CartItemModel(BaseModel):
     discountAmount: float = 0
     totalPrice: float = 0
     baseTotal: float = 0
+    unitDiscount: float = 0
+    modelCode: str = ""
+    colorName: str = ""
+    sizeName: str = ""
+    originalInvoiceId: str = ""
+    originalLineId: str = ""
     isPackage: bool = False
     selected: bool = False
     selectedCount: float = 0
@@ -3726,10 +3732,8 @@ def _save_or_complete_exchange(cur, request):
     if not key or len(key) > 80 or not request.session_id or not request.user_id:
         _conflict("بيانات التبديل أو جلسة الصندوق غير مكتملة.")
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("exchange:" + key,))
-    permissions = _lock(cur, "UsersPermissions", request.user_id)
-    if not permissions or (permissions.get("m_id"), permissions.get("p_id")) != (
-        request.manager_id, request.branch_id
-    ) or not (permissions.get("returnInv") is True or permissions.get("admin") is True):
+    permissions = _user_permissions(cur, request)
+    if not (permissions.get("returnInv") is True or permissions.get("admin") is True):
         raise HTTPException(status_code=403, detail="المستخدم لا يملك صلاحية التبديل.")
     old = _lock(cur, "Exchanges", key)
     scope = (request.manager_id, request.branch_id)
@@ -3755,6 +3759,7 @@ def _save_or_complete_exchange(cur, request):
     replacement = submitted.get("newInv") or {}
     if not returned.get("cartItems"):
         _conflict("حدد المواد المرتجعة أولًا.")
+    returned = _check_exchange_return(cur, request, permissions, returned, approved=bool(old))
     returned_mills = _exchange_mills(returned)
     replacement_mills = _exchange_mills(replacement)
     now = time_ns() // 1_000_000
@@ -3822,7 +3827,544 @@ def _save_or_complete_exchange(cur, request):
     return record, changes, False
 
 
-from fastapi import Request as ApparelHttpRequest
+# ---------------------------------------------------------------------------
+# Clothing and shoes: a model is a parent material and every colour and size is
+# a stock material of its own under it (subItemId).
+# ---------------------------------------------------------------------------
+
+class ApparelModelRequest(BaseModel):
+    operation_id: str
+    manager_id: str
+    branch_id: str
+    user_id: str
+    user_name: str
+    session_id: str = ""
+    model: dict
+    variants: list[dict]
+    auto_barcode: bool = True
+
+
+def _user_permissions(cur, request):
+    """Permissions of a user of this branch, or an empty dict."""
+    permissions = _lock(cur, "UsersPermissions", request.user_id) or {}
+    scope = request.manager_id, request.branch_id
+    if (permissions.get("m_id"), permissions.get("p_id")) == scope:
+        return permissions
+    # Permission documents may carry the scope of the user who saved them.
+    employee = _lock(cur, "PosEmps", request.user_id) or {}
+    if (employee.get("posManagerId"), employee.get("pointOfSaleId")) == scope:
+        return permissions
+    return {}
+
+
+def _text(value, limit, title):
+    text = " ".join(str(value or "").split())
+    if len(text) > limit:
+        _conflict(f"{title} أطول من {limit} حرف.")
+    return text
+
+
+def _price(value, title):
+    price = round(_number(value or 0), 3)
+    if price < 0:
+        _conflict(f"{title} غير صالح.")
+    return price
+
+
+def _used_barcodes(cur, scope, codes, own_ids=()):
+    """The given barcodes which another material of the branch already answers to."""
+    cur.execute(
+        """SELECT data->>'serialNo', data->>'packageSerialNo',
+                  data->'otherSerials', data->'otherPackageSerials', data->>'ar_name'
+           FROM "Categories"
+           WHERE data->>'posManagerId' = %s AND data->>'posId' = %s AND id <> ALL(%s)
+             AND (data->>'serialNo' = ANY(%s) OR data->>'packageSerialNo' = ANY(%s)
+               OR (data->'otherSerials') ?| %s OR (data->'otherPackageSerials') ?| %s)""",
+        (*scope, list(own_ids), *([list(codes)] * 4)),
+    )
+    wanted, used = set(codes), {}
+    for serial, package, others, package_others, name in cur.fetchall():
+        for code in {serial, package, *(others or []), *(package_others or [])} & wanted:
+            used[code] = name or ""
+    return used
+
+
+def _next_barcodes(cur, scope, count, settings, taken):
+    """Continue the branch's automatic barcode sequence, skipping used numbers."""
+    number = max(1, int(_number(settings.get("autoBarcode") or 1000000001)))
+    barcodes = []
+    while len(barcodes) < count:
+        size = max(50, count)
+        block = [str(number + offset) for offset in range(size)]
+        used = _used_barcodes(cur, scope, block)
+        for code in block:
+            number += 1
+            if code not in used and code not in taken:
+                barcodes.append(code)
+                if len(barcodes) == count:
+                    break
+    return barcodes, number
+
+
+def _save_apparel_model(cur, request):
+    scope = request.manager_id, request.branch_id
+    if not request.operation_id or len(request.operation_id) > 60:
+        _conflict("معرّف العملية غير صالح.")
+    cur.execute("SELECT pg_advisory_xact_lock(721549, hashtext(%s))", (":".join(scope),))
+    permissions = _user_permissions(cur, request)
+    if not any(permissions.get(key) is True for key in ("admin", "addSubItems", "updateItems")):
+        raise HTTPException(status_code=403, detail="المستخدم لا يملك صلاحية تعريف المواد.")
+
+    submitted = request.model
+    model_id = str(submitted.get("id") or "")
+    if not model_id or len(model_id) > 60:
+        _conflict("معرّف الموديل غير صالح.")
+    previous = _lock(cur, "Categories", model_id)
+    if previous and ((previous.get("posManagerId"), previous.get("posId")) != scope
+                     or previous.get("categoryType") != "0"):
+        raise HTTPException(status_code=404, detail="الموديل غير موجود في هذا الفرع.")
+
+    name = _text(submitted.get("ar_name"), 120, "اسم الموديل")
+    code = _text(submitted.get("modelCode"), 48, "رقم الموديل")
+    if not name or not code:
+        _conflict("أدخل اسم الموديل ورقمه.")
+    cur.execute(
+        """SELECT data->>'ar_name' FROM "Categories"
+           WHERE id <> %s AND data->>'posManagerId' = %s AND data->>'posId' = %s
+             AND data->>'categoryType' = '0' AND lower(data->>'modelCode') = lower(%s) LIMIT 1""",
+        (model_id, *scope, code),
+    )
+    duplicate = cur.fetchone()
+    if duplicate:
+        _conflict(f"رقم الموديل {code} مستخدم في «{duplicate[0]}».")
+
+    section = _lock(cur, "MainItems", str(submitted.get("mainItemId") or ""))
+    if not section or (section.get("posManagerId"), section.get("posId")) != scope:
+        _conflict("اختر الصنف الرئيسي للموديل.")
+    stock_id = (previous or {}).get("stockId") or str(submitted.get("stockId") or "")
+    stock = _lock(cur, "Stocks", stock_id)
+    if not stock or (stock.get("posManagerId"), stock.get("posId")) != scope:
+        _conflict("اختر مستودعًا موجودًا في هذا الفرع.")
+
+    now = time_ns() // 1_000_000
+    price = _price(submitted.get("itemPrice"), "سعر البيع")
+    cost = _price(submitted.get("purchasePrice"), "سعر التكلفة")
+    if not price:
+        _conflict("سعر البيع يجب أن يكون أكبر من صفر.")
+    discount = _price(submitted.get("discount"), "الخصم")
+    percent = submitted.get("percentDiscount") is not False
+    if discount > (100 if percent else price):
+        _conflict("الخصم أكبر من سعر البيع.")
+    shared = {
+        "mainItemId": submitted["mainItemId"], "mainItemName": section.get("ar_name", ""),
+        "stockId": stock_id, "stockName": stock.get("name", ""),
+        "printerId": section.get("printerId") or "", "printerName": section.get("printerName") or "",
+        "modelCode": code, "brand": _text(submitted.get("brand"), 60, "الماركة"),
+        "season": _text(submitted.get("season"), 60, "الموسم"),
+        "gender": _text(submitted.get("gender"), 30, "الفئة"),
+        "taxPercent": _price(submitted.get("taxPercent"), "الضريبة"),
+        "discount": discount, "percentDiscount": percent,
+        "lastUpdateDate": now, "udate": now, "uid": request.user_id, "uname": request.user_name,
+    }
+    owner = {
+        "posManagerId": request.manager_id, "m_id": request.manager_id,
+        "posId": request.branch_id, "p_id": request.branch_id,
+    }
+    blank = {
+        **owner, "ar_description": "", "en_description": "", "printerIP": "", "image": "",
+        "color": "", "priority": 0, "serialNo": "", "packageSerialNo": "",
+        "availableSaleQuantity": 0, "quantity": 0, "alarmAt": 0, "quantityType": "قطعة",
+        "enableAlarm": False, "enableQuantityCalculator": False, "packagePrice": 0,
+        "packageQuantity": 0, "packageItemsQuantity": 1, "packageQuantityType": "",
+        "lastInvoiceNo": "", "supplierId": "", "isSync": False, "isSale": False, "archiveNo": "",
+        "entryVouchers": [], "productionEquation": [], "pricesList": [], "isWeightItem": False,
+        "rawMaterials": False, "otherSerials": [], "otherPackageSerials": [], "active": True,
+    }
+    en_name = _text(submitted.get("en_name"), 120, "الاسم الإنجليزي") or name
+    model = {
+        **(previous or {**blank, "id": model_id, "categoryType": "0", "subItemId": ""}), **shared,
+        "ar_name": name, "en_name": en_name, "itemPrice": price, "purchasePrice": cost,
+        "sizeGroup": _text(submitted.get("sizeGroup"), 60, "نظام المقاسات"),
+        "active": submitted.get("active") is not False,
+    }
+    if isinstance(submitted.get("image"), str):
+        model["image"] = submitted["image"]
+
+    cur.execute(
+        """SELECT id, data FROM "Categories" WHERE data->>'posManagerId' = %s
+           AND data->>'posId' = %s AND data->>'subItemId' = %s ORDER BY id FOR UPDATE""",
+        (*scope, model_id),
+    )
+    existing = dict(cur.fetchall())
+
+    def cell(color, size):
+        return color.casefold(), size.casefold()
+
+    by_cell = {cell(item.get("colorName") or "", item.get("sizeName") or ""): item_id
+               for item_id, item in existing.items()}
+    if not request.variants or len(request.variants) > 400:
+        _conflict("عدد الألوان والمقاسات يجب أن يكون بين 1 و400.")
+    seen, saved, barcodes, entry_lines = set(), [], {}, []
+    for index, line in enumerate(request.variants):
+        color = _text(line.get("colorName"), 40, "اللون")
+        size = _text(line.get("sizeName"), 24, "المقاس")
+        title = " ".join(part for part in (color, size) if part) or name
+        if cell(color, size) in seen:
+            _conflict(f"اللون والمقاس «{title}» مكرر.")
+        seen.add(cell(color, size))
+        # A repeated save after a lost reply finds the same colour and size again.
+        variant_id = by_cell.get(cell(color, size)) or str(line.get("id") or "")
+        old = existing.get(variant_id)
+        if line.get("id") and not old:
+            _conflict(f"«{title}» لم يعد موجودًا. أعد فتح الموديل.")
+        if not old:
+            variant_id = f"{model_id}-{time_ns() // 1000}-{index}"
+        custom = line.get("itemPrice") not in (None, "")
+        barcode = str(line.get("serialNo") or (old or {}).get("serialNo") or "").strip()
+        if len(barcode) > 64 or barcode.lower().startswith("cg"):
+            _conflict(f"باركود «{title}» غير صالح.")
+        if barcode in barcodes:
+            _conflict(f"الباركود {barcode} مكرر في الموديل.")
+        if barcode:
+            barcodes[barcode] = variant_id
+        variant = {
+            **(old or {**blank, "id": variant_id, "categoryType": "3", "subItemId": model_id,
+                       "purchasePrice": cost}),
+            **shared,
+            "ar_name": " ".join(part for part in (name, color, size) if part),
+            "en_name": " ".join(part for part in (en_name, color, size) if part),
+            "subItemName": name, "colorName": color, "sizeName": size,
+            "colorOrder": int(_number(line.get("colorOrder") or 0)),
+            "sizeOrder": int(_number(line.get("sizeOrder") or 0)),
+            "serialNo": barcode, "customPrice": custom,
+            "itemPrice": _price(line["itemPrice"], f"سعر «{title}»") if custom else price,
+            "active": model["active"] and line.get("active") is not False,
+        }
+        if not variant["itemPrice"]:
+            _conflict(f"سعر «{title}» يجب أن يكون أكبر من صفر.")
+        saved.append((variant_id, variant, old))
+        count = _number(line.get("count") or 0)
+        if count < 0 or count != int(count):
+            _conflict(f"كمية «{title}» يجب أن تكون عددًا صحيحًا.")
+        if count:
+            entry_lines.append({"categoryId": variant_id, "categoryName": variant["ar_name"],
+                                "count": count, "price": cost, "discount": 0, "isPackage": False})
+
+    changed = {code: item_id for code, item_id in barcodes.items()
+               if (existing.get(item_id) or {}).get("serialNo") != code}
+    if changed:
+        used = _used_barcodes(cur, scope, changed, own_ids=list(existing))
+        if used:
+            taken, item_name = next(iter(used.items()))
+            _conflict(f"الباركود {taken} مستخدم مسبقًا في «{item_name}».")
+        for item_id, item in existing.items():
+            others = {*(item.get("otherSerials") or []), *(item.get("otherPackageSerials") or []),
+                      item.get("packageSerialNo") or ""} - {""}
+            kept = item.get("serialNo") if item_id not in {row[0] for row in saved} else None
+            for barcode, target in changed.items():
+                if target != item_id and (barcode in others or barcode == kept):
+                    _conflict(f"الباركود {barcode} مستخدم مسبقًا في «{item.get('ar_name', '')}».")
+
+    changes = []
+    missing = [variant for _, variant, _ in saved if not variant["serialNo"]]
+    if missing:
+        if not request.auto_barcode:
+            _conflict("أدخل باركود لكل مقاس أو فعّل تسلسل الباركود التلقائي.")
+        settings = _lock(cur, "POS_settings", request.branch_id)
+        if settings is None:
+            _conflict("إعدادات الفرع غير موجودة لترقيم الباركود.")
+        generated, following = _next_barcodes(cur, scope, len(missing), settings, barcodes)
+        for variant, barcode in zip(missing, generated):
+            variant["serialNo"] = barcode
+        _store(cur, changes, "POS_settings", request.branch_id, {
+            **settings, "posId": request.branch_id, "p_id": request.branch_id, "autoBarcode": following,
+        }, settings)
+    _store(cur, changes, "Categories", model_id, model, previous)
+    for variant_id, variant, old in saved:
+        _store(cur, changes, "Categories", variant_id, variant, old)
+    submitted_ids = {row[0] for row in saved}
+    for variant_id, old in existing.items():
+        if variant_id not in submitted_ids and old.get("active") is not False:
+            # Sales and stock history still point at a removed size: hide it, never delete it.
+            _store(cur, changes, "Categories", variant_id, {**old, "active": False, "udate": now}, old)
+    _queue_all(cur, changes, request, now)
+
+    if entry_lines:
+        _, moved = _approve_voucher(cur, VoucherApproval(
+            voucher_id=f"apparel-{request.operation_id}", manager_id=request.manager_id,
+            branch_id=request.branch_id, user_id=request.user_id, user_name=request.user_name,
+            session_id=request.session_id,
+            voucher={"voucherType": "1", "stockId": stock_id, "invoiceItems": entry_lines,
+                     "date": now, "startQuantity": previous is None, "note": f"كميات الموديل {code}"},
+        ))
+        changes += moved
+    cur.execute('SELECT id, data FROM "Categories" WHERE id = ANY(%s)', ([row[0] for row in saved],))
+    current = dict(cur.fetchall())
+    return {"model": model, "variants": [current[row[0]] for row in saved]}, changes
+
+
+# ---------------------------------------------------------------------------
+# Returns and exchanges against the original invoice.
+# ---------------------------------------------------------------------------
+
+class ReturnLookup(BaseModel):
+    manager_id: str
+    branch_id: str
+    user_id: str
+    bill_no: str = ""
+    invoice_id: str = ""
+
+
+class ReturnRequest(BaseModel):
+    operation_id: str
+    manager_id: str
+    branch_id: str
+    user_id: str
+    user_name: str
+    session_id: str
+    invoice_id: str
+    lines: list[dict]
+    note: str = ""
+    password: str = ""
+
+
+def _return_policy(cur, branch_id):
+    cur.execute('SELECT data FROM "POS_settings" WHERE id = %s', (branch_id,))
+    settings = (cur.fetchone() or [{}])[0] or {}
+    enabled = settings.get("returnPolicyEnabled")
+    if enabled is None:
+        # Branches that never saved the policy: on for clothing, unchanged for the rest.
+        cur.execute('SELECT data->>\'type\' FROM "PointOfSales" WHERE id = %s', (branch_id,))
+        row = cur.fetchone()
+        enabled = bool(row and row[0] == "apparel")
+    days = settings.get("returnDays")
+    return {
+        "enabled": enabled is True,
+        "days": 14 if days is None else max(0, int(_number(days))),
+        "withoutInvoice": settings.get("returnWithoutInvoice") is True,
+        "password": str(settings.get("transactionPassword") or ""),
+    }
+
+
+def _line_key(lines, index):
+    line_id = str(lines[index].get("id") or "")
+    if line_id and sum(str(line.get("id") or "") == line_id for line in lines) == 1:
+        return line_id
+    return f"#{index}"
+
+
+def _returned_quantities(cur, invoice_id):
+    cur.execute(
+        """SELECT line->>'originalLineId', sum(public.warehouse_decimal(line->>'quantity'))
+           FROM "CashInvoices" invoice
+           CROSS JOIN LATERAL jsonb_array_elements(invoice.data->'cartItems') line
+           WHERE invoice.data->>'type' = '11'
+             AND invoice.data->'cartItems'->0->>'originalInvoiceId' = %s
+           GROUP BY 1""",
+        (invoice_id,),
+    )
+    return {key: Decimal(quantity or 0) for key, quantity in cur.fetchall()}
+
+
+def _returnable_lines(cur, invoice_id, invoice):
+    """What is left to return from a sale, and what the customer paid for it."""
+    lines = invoice.get("cartItems") or []
+
+    def amount(value):
+        return Decimal(str(_number(value or 0)))
+
+    subtotal = sum((amount(line.get("totalPrice")) for line in lines), Decimal(0))
+    discount = amount(invoice.get("discountAmount"))
+    if invoice.get("isDisPercent") is True:
+        discount = subtotal * discount / 100
+    returned = _returned_quantities(cur, invoice_id)
+    result = []
+    for index, line in enumerate(lines):
+        key = _line_key(lines, index)
+        quantity, total = amount(line.get("quantity")), amount(line.get("totalPrice"))
+        paid = total - (discount * total / subtotal if subtotal else 0)
+        done = returned.get(key, Decimal(0))
+        result.append({"key": key, "line": line, "quantity": quantity, "returned": done,
+                       "remaining": max(Decimal(0), quantity - done), "paid": max(Decimal(0), paid)})
+    return result
+
+
+def _refund(row, quantity):
+    """Refund in mills. Partial returns always add up to what was paid."""
+    from decimal import ROUND_HALF_UP
+
+    def upto(units):
+        return (row["paid"] * 1000 * units / row["quantity"]).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+
+    return int(upto(row["returned"] + quantity) - upto(row["returned"]))
+
+
+def _return_lines(cur, request, invoice_id, requested):
+    """Check requested quantities against a locked sale and price them."""
+    invoice = _lock(cur, "CashInvoices", invoice_id)
+    if not invoice or (invoice.get("posManagerId"), invoice.get("posId")) != (
+        request.manager_id, request.branch_id
+    ):
+        raise HTTPException(status_code=404, detail="الفاتورة غير موجودة في هذا الفرع.")
+    if invoice.get("type") == "4":
+        _conflict("هذه فاتورة ذمم. الإرجاع النقدي والتبديل للفواتير المدفوعة فقط.")
+    if invoice.get("type") not in ("1", "8", "9") or invoice.get("warehouseTenderCopy") is True:
+        _conflict("هذه الفاتورة غير قابلة للإرجاع.")
+    rows = {row["key"]: row for row in _returnable_lines(cur, invoice_id, invoice)}
+    wanted = {}
+    for key, value in requested:
+        wanted[key] = wanted.get(key, Decimal(0)) + Decimal(str(_number(value, positive=True)))
+    if not wanted:
+        _conflict("حدد المواد المرتجعة أولًا.")
+    result = []
+    for key, quantity in wanted.items():
+        row = rows.get(key)
+        if not row or not row["line"].get("categoryId"):
+            _conflict("إحدى المواد غير موجودة في الفاتورة الأصلية.")
+        line = row["line"]
+        name = line.get("categoryArName") or line.get("categoryId")
+        if quantity > row["remaining"]:
+            _conflict(f"المتبقي للإرجاع من «{name}» هو {row['remaining'].normalize():f} فقط.")
+        mills = _refund(row, quantity)
+        total = mills / 1000
+        result.append({
+            **{field: value for field, value in line.items() if field not in ("cartItems", "unitDiscount")},
+            "quantity": float(quantity), "oldQuantity": 0, "price": float(Decimal(mills) / 1000 / quantity),
+            "discountPercent": 0, "discountAmount": 0, "totalPrice": total, "baseTotal": total,
+            "taxAmount": total * _number(line.get("tax") or 0) / 100, "cartItems": [],
+            "originalInvoiceId": invoice_id, "originalLineId": key,
+        })
+    return invoice, result
+
+
+def _check_return_period(policy, permissions, invoice, password):
+    if permissions.get("admin") is True or not policy["enabled"]:
+        return
+    age = time_ns() // 1_000_000 - _number(invoice.get("date") or 0)
+    if age <= policy["days"] * 86_400_000:
+        return
+    if password and policy["password"] and password == policy["password"]:
+        return
+    if password:
+        raise HTTPException(status_code=403, detail="كلمة سر المعاملات غير صحيحة.")
+    # 428 tells the app to ask for the manager's password and send the request again.
+    raise HTTPException(
+        status_code=428,
+        detail=f"مضى على الفاتورة أكثر من {policy['days']} يوم. موافقة المدير مطلوبة.",
+    )
+
+
+def _return_operator(cur, request):
+    permissions = _user_permissions(cur, request)
+    if not (permissions.get("returnInv") is True or permissions.get("admin") is True):
+        raise HTTPException(status_code=403, detail="المستخدم لا يملك صلاحية الإرجاع.")
+    return permissions
+
+
+def _return_lookup(cur, request):
+    _return_operator(cur, request)
+    policy = _return_policy(cur, request.branch_id)
+    column, value = ("id", request.invoice_id) if request.invoice_id else ("data->>'billNo'", request.bill_no.strip())
+    if not value:
+        _conflict("أدخل رقم الفاتورة.")
+    cur.execute(
+        f"""SELECT id, data FROM "CashInvoices"
+            WHERE {column} = %s AND data->>'posId' = %s AND data->>'posManagerId' = %s
+              AND data->>'type' IN ('1', '4', '8', '9')
+              AND COALESCE(data->>'warehouseTenderCopy', '') <> 'true'
+            ORDER BY public.warehouse_decimal(data->>'date') DESC NULLS LAST LIMIT 10""",
+        (value, request.branch_id, request.manager_id),
+    )
+    now = time_ns() // 1_000_000
+    invoices = []
+    for invoice_id, invoice in cur.fetchall():
+        rows = _returnable_lines(cur, invoice_id, invoice)
+        invoices.append({
+            "id": invoice_id, "billNo": invoice.get("billNo"), "date": invoice.get("date"),
+            "type": invoice.get("type"), "userName": invoice.get("userName", ""),
+            "customerName": invoice.get("customerName") or "",
+            "needsApproval": policy["enabled"] and
+                now - _number(invoice.get("date") or 0) > policy["days"] * 86_400_000,
+            "lines": [{
+                "key": row["key"], "name": row["line"].get("categoryArName", ""),
+                "colorName": row["line"].get("colorName") or "", "sizeName": row["line"].get("sizeName") or "",
+                "barcode": row["line"].get("barcode", ""), "categoryId": row["line"].get("categoryId", ""),
+                "quantity": float(row["quantity"]), "returned": float(row["returned"]),
+                "remaining": float(row["remaining"]),
+                "paid": float(row["paid"]),
+            } for row in rows],
+        })
+    return {"invoices": invoices, "days": policy["days"]}
+
+
+def _open_session(cur, request):
+    session = _lock(cur, "Sessions", request.session_id)
+    if not session or (
+        session.get("posManagerId"), session.get("posId"), session.get("userId")
+    ) != (request.manager_id, request.branch_id, request.user_id) or str(session.get("dateEnd")) != "0":
+        _conflict("افتح جلسة صندوق للمتابعة.")
+
+
+def _return_sale(cur, request):
+    """Cash refund for lines of one sale. Repeating an operation returns the same invoice."""
+    if not request.operation_id or len(request.operation_id) > 60:
+        _conflict("معرّف العملية غير صالح.")
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("return:" + request.operation_id,))
+    permissions = _return_operator(cur, request)
+    invoice_id = f"return-{request.operation_id}"
+    saved = _lock(cur, "CashInvoices", invoice_id)
+    if saved:
+        if (saved.get("posManagerId"), saved.get("posId")) != (request.manager_id, request.branch_id):
+            _conflict("معرّف العملية مستخدم مسبقًا.")
+        return saved, True
+    _open_session(cur, request)
+    if _lock(cur, "POS_settings", request.branch_id) is None:
+        _conflict("إعدادات نقطة البيع غير موجودة.")
+    invoice, lines = _return_lines(cur, request, request.invoice_id,
+                                   [(line.get("key"), line.get("quantity")) for line in request.lines])
+    _check_return_period(_return_policy(cur, request.branch_id), permissions, invoice, request.password)
+    note = f"مرتجع فاتورة رقم {invoice.get('billNo')}"
+    data = {
+        # No customerId: the money is handed back, so the customer's balance must not move.
+        "id": invoice_id, "type": "11", "paymentType": "", "sessionId": request.session_id,
+        "note": f"{note} - {request.note.strip()}" if request.note.strip() else note,
+        "customerName": invoice.get("customerName") or "", "customerPhone": invoice.get("customerPhone") or "",
+        "paymentAmount": 0, "uid": request.user_id, "uname": request.user_name,
+        "udate": time_ns() // 1_000_000,
+    }
+    user = {"pointOfSaleId": request.branch_id, "posManagerId": request.manager_id,
+            "id": request.user_id, "name": request.user_name, "sessionId": request.session_id}
+    cur.execute("SELECT set_config('magic_pos.warehouse_capture', 'off', true), "
+                "set_config('magic_pos.warehouse_tender_copy', 'off', true)")
+    cur.execute("SELECT create_invoice(%s::jsonb,%s::jsonb,%s::jsonb,true,true,false)",
+                (Json(data), Json(lines), Json(user)))
+    result = cur.fetchone()[0]
+    if not result.get("success"):
+        _conflict(result.get("message") or "تعذّر حفظ المرتجع.")
+    return _lock(cur, "CashInvoices", result["invoice_id"]), False
+
+
+def _check_exchange_return(cur, request, permissions, returned, approved):
+    """Price exchanged goods from their sale. Returns the cart lines to save."""
+    lines = returned.get("cartItems") or []
+    policy = _return_policy(cur, request.branch_id)
+    originals = {line.get("originalInvoiceId") or "" for line in lines}
+    if originals == {""}:
+        if policy["enabled"] and permissions.get("admin") is not True and not (
+            policy["withoutInvoice"] and permissions.get("returnWithoutInvoice") is True
+        ):
+            _conflict("التبديل يحتاج رقم الفاتورة الأصلية.")
+        return returned
+    if len(originals) != 1:
+        _conflict("مواد التبديل يجب أن تكون من فاتورة واحدة.")
+    invoice, priced = _return_lines(
+        cur, request, originals.pop(),
+        [(line.get("originalLineId"), line.get("quantity")) for line in lines])
+    if not approved:
+        _check_return_period(policy, permissions, invoice, str(request.exchange.get("returnPassword") or ""))
+    return {**returned, "cartItems": priced, "discountAmount": 0, "isDisPercent": False,
+            "tableServiceAmount": 0, "deliveryMethodAmount": 0, "deliveryAmount": 0, "customerId": ""}
+
 
 def install_warehouse_transfer(app, get_connection, ensure_table, notify_websockets, authenticate=None):
     def local_principal():
@@ -3836,53 +4378,13 @@ def install_warehouse_transfer(app, get_connection, ensure_table, notify_websock
         ) != (request.manager_id, request.branch_id, request.user_id):
             raise HTTPException(status_code=403, detail="الطلب خارج نطاق المستخدم.")
 
-    # Optional apparel draft catalog. Disabled unless explicitly scoped to a test branch.
-    import os as _apparel_os
-    _scope = (_apparel_os.getenv("MAGIC_APPAREL_MANAGER"), _apparel_os.getenv("MAGIC_APPAREL_BRANCH"))
-    if all(_scope):
-        @app.post("/api/warehouse/apparel/catalog")
-        def apparel_catalog(payload: dict, client: ApparelHttpRequest, principal=principal_dependency):
-            scope = (payload.get("manager_id"), payload.get("branch_id"))
-            user = payload.get("user_id")
-            if scope != _scope or not isinstance(user, str) or not user:
-                raise HTTPException(403, "خارج نطاق الفرع التجريبي")
-            if authenticate is not None:
-                if not principal or (principal.get("m_id"), principal.get("p_id"), principal.get("sub")) != (*scope, user):
-                    raise HTTPException(403, "المستخدم خارج نطاق الفرع")
-            elif (not client.client or client.client.host not in ("127.0.0.1", "::1")
-                  or "origin" in client.headers or "x-forwarded-for" in client.headers
-                  or user != _apparel_os.getenv("MAGIC_APPAREL_LOCAL_ADMIN")):
-                raise HTTPException(403, "التجربة المحلية متاحة لمسؤول الجهاز فقط")
-            body = payload.get("model")
-            if not isinstance(body, dict):
-                raise HTTPException(422, "بيانات الموديل مطلوبة")
-            import json as _json
-            try:
-                with get_connection() as conn:
-                    conn.autocommit = False
-                    with conn, conn.cursor() as cur:
-                        cur.execute("SELECT magic_apparel.catalog(%s,%s,%s,%s::jsonb)",
-                                    (*scope, user, _json.dumps(body, allow_nan=False)))
-                        record = cur.fetchone()[0]
-            except psycopg2.Error as err:
-                if err.pgcode == "23505":
-                    raise HTTPException(409, "رقم الموديل أو الباركود أو المقاس واللون مكرر")
-                if err.pgcode == "42501":
-                    raise HTTPException(403, "صلاحية مدير الفرع مطلوبة")
-                if (err.pgcode or "")[:2] in ("22", "23"):
-                    raise HTTPException(422, "راجع بيانات الموديل والكميات والمستودع")
-                raise HTTPException(503, "تعذر الوصول إلى كتالوج الألبسة")
-            if record is None:
-                raise HTTPException(404, "الموديل غير موجود")
-            return record
-
     @app.post("/api/warehouse/save_exchange")
     def save_exchange(request: ExchangeRequest, background_tasks: BackgroundTasks, principal=principal_dependency):
         check_scope(request, principal)
         with get_connection() as conn:
             conn.autocommit = False
             with conn, conn.cursor() as cur:
-                for collection in ("Exchanges", "Sessions", "CashInvoices", "UsersPermissions"):
+                for collection in ("Exchanges", "Sessions", "CashInvoices", "PosEmps", "UsersPermissions"):
                     ensure_table(cur, collection)
                 record, changes, replay = _save_or_complete_exchange(cur, request)
         for collection, document_id, data, old in changes:
@@ -3891,6 +4393,45 @@ def install_warehouse_transfer(app, get_connection, ensure_table, notify_websock
                 {"docId": document_id, "type": "update" if old else "set", "data": data},
             )
         return {"success": True, "exchange": record, "replay": replay}
+
+    @app.post("/api/warehouse/save_apparel_model")
+    def save_apparel_model(request: ApparelModelRequest, background_tasks: BackgroundTasks, principal=principal_dependency):
+        check_scope(request, principal)
+        with get_connection() as conn:
+            conn.autocommit = False
+            with conn, conn.cursor() as cur:
+                for collection in ("Categories", "CategoryTransAction", "MainItems", "POS_settings", "PosEmps",
+                                   "PurchaseInvoices", "Stocks", "StockVouchers", "UsersPermissions"):
+                    ensure_table(cur, collection)
+                record, changes = _save_apparel_model(cur, request)
+        for collection, document_id, data, old in changes:
+            background_tasks.add_task(
+                notify_websockets, collection, "update",
+                {"docId": document_id, "type": "update" if old else "set", "data": data},
+            )
+        return {"success": True, **record}
+
+    @app.post("/api/warehouse/return_lookup")
+    def return_lookup(request: ReturnLookup, principal=principal_dependency):
+        check_scope(request, principal)
+        with get_connection() as conn:
+            conn.autocommit = False
+            with conn, conn.cursor() as cur:
+                for collection in ("CashInvoices", "PointOfSales", "POS_settings", "PosEmps", "UsersPermissions"):
+                    ensure_table(cur, collection)
+                return {"success": True, **_return_lookup(cur, request)}
+
+    @app.post("/api/warehouse/return_invoice")
+    def return_invoice(request: ReturnRequest, principal=principal_dependency):
+        check_scope(request, principal)
+        with get_connection() as conn:
+            conn.autocommit = False
+            with conn, conn.cursor() as cur:
+                for collection in ("CashInvoices", "PointOfSales", "POS_settings", "PosEmps", "Sessions",
+                                   "UsersPermissions"):
+                    ensure_table(cur, collection)
+                invoice, replay = _return_sale(cur, request)
+        return {"success": True, "invoice": invoice, "replay": replay}
 
     @app.post("/api/warehouse/approve_transfer")
     def approve_transfer(request: TransferApproval, background_tasks: BackgroundTasks, principal=principal_dependency):
