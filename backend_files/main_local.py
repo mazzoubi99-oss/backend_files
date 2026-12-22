@@ -3531,8 +3531,11 @@ def _approve(cur, request):
     stocks = {}
     for stock_id in sorted((source_id, target_id)):
         stock = _lock(cur, "Stocks", stock_id)
-        if not stock or stock.get("posManagerId") != request.manager_id or not stock.get("posId"):
-            _conflict("أحد المستودعات غير موجود لهذا المتجر.")
+        name = voucher.get("stockName" if stock_id == source_id else "toStockName") or stock_id
+        if not stock:
+            _conflict(f"مستودع «{name}» لم يصل لهذا السيرفر بعد. انتظر المزامنة ثم أعد اعتماد السند.")
+        if stock.get("posManagerId") != request.manager_id or not stock.get("posId"):
+            _conflict(f"مستودع «{name}» غير مرتبط بأحد فروع هذا المتجر.")
         stocks[stock_id] = stock
 
     # Lock the referenced categories plus recipe ingredients before reading balances.
@@ -3692,9 +3695,9 @@ def _approve(cur, request):
     branch_ids = {stock["posId"] for stock in stocks.values()}
     settings = {branch_id: _lock(cur, "POS_settings", branch_id)
                 for branch_id in sorted(branch_ids)}
-    if any(value is None for value in settings.values()):
-        _conflict("إعدادات أحد الفرعين غير موجودة. جهّز إعدادات الفرع قبل اعتماد التحويل.")
-    next_settings = {branch_id: dict(value) for branch_id, value in settings.items()}
+    # A branch whose settings have not arrived is numbered from its saved
+    # vouchers. Its own settings are never invented here.
+    next_settings = {branch_id: dict(value or {}) for branch_id, value in settings.items()}
 
     for kind, stock_id, items, note in (
         ("2", source_id, outgoing, f"تحويل إلى {stocks[target_id].get('name', '')}"),
@@ -3706,6 +3709,14 @@ def _approve(cur, request):
         branch_id = stocks[stock_id]["posId"]
         counter = "entryVoucherCount" if kind == "1" else "releaseVoucherCount"
         number = max(1, int(_number(next_settings[branch_id].get(counter, 1))))
+        if settings[branch_id] is None:
+            cur.execute(
+                """SELECT COALESCE(MAX((data->>'billNo')::bigint), 0) + 1 FROM "StockVouchers"
+                   WHERE data->>'posId' = %s AND data->>'posManagerId' = %s
+                     AND data->>'voucherType' = %s AND data->>'billNo' ~ '^[0-9]{1,15}$'""",
+                (branch_id, request.manager_id, kind),
+            )
+            number = cur.fetchone()[0]
         next_settings[branch_id][counter] = number + 1
         _store(cur, changes, "StockVouchers", child_id, {
             **owner, "id": child_id, "transferId": voucher_id, "voucherType": kind,
@@ -3717,6 +3728,8 @@ def _approve(cur, request):
             "lastUpdateByUserId": request.user_id, "lastUpdateByUserName": request.user_name,
         })
     for branch_id, updated in next_settings.items():
+        if settings[branch_id] is None:
+            continue
         _store(cur, changes, "POS_settings", branch_id,
                {**updated, "posId": branch_id, "p_id": branch_id}, settings[branch_id])
 
