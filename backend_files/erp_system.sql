@@ -5723,7 +5723,8 @@ DECLARE
         'invoiceCount', 'purchaseInvoiceCount', 'returnPurchaseInvoiceCount',
         'billOfExchangeCount', 'invoicePaymentCount', 'receiptVoucherCount',
         'entryVoucherCount', 'releaseVoucherCount', 'defectiveVoucherCount',
-        'changeVoucherCount', 'hallBookCount', 'orderNo', 'reportNo'
+        'changeVoucherCount', 'hallBookCount', 'orderNo', 'reportNo',
+        'autoBarcode', 'udate'
     ];
 BEGIN
     IF collection_name IS NULL OR (collection_name NOT IN (
@@ -5785,17 +5786,32 @@ BEGIN
         saved := current_doc;
         FOR field, value IN SELECT key, entry FROM jsonb_each(incoming) AS entries(key, entry) LOOP
             IF field = ANY(counters) THEN
-                saved := jsonb_set(saved, ARRAY[field], to_jsonb(GREATEST(
-                    (current_doc->>field)::bigint, (value #>> '{}')::bigint
-                )));
-            ELSIF previous IS NOT NULL AND previous->field IS DISTINCT FROM value THEN
-                IF current_doc->field IS DISTINCT FROM previous->field
-                    AND current_doc->field IS DISTINCT FROM value THEN
-                    RETURN jsonb_build_object('status','conflict','detail','Store settings changed on both ends');
+                -- Counters and the edit time only move forward.
+                IF (value #>> '{}') ~ '^[0-9]+(\.[0-9]+)?$' AND (
+                    COALESCE(current_doc->>field, '') !~ '^[0-9]+(\.[0-9]+)?$'
+                    OR (value #>> '{}')::numeric > (current_doc->>field)::numeric
+                ) THEN
+                    saved := jsonb_set(saved, ARRAY[field], value);
                 END IF;
-                saved := jsonb_set(saved, ARRAY[field], value);
-            ELSIF previous IS NULL AND current_doc->field IS DISTINCT FROM value THEN
-                RETURN jsonb_build_object('status','conflict','detail','Store settings require an original snapshot');
+            ELSIF previous IS NULL THEN
+                -- Without a snapshot nobody edited this field: only fill gaps.
+                IF NOT current_doc ? field THEN
+                    saved := jsonb_set(saved, ARRAY[field], value);
+                END IF;
+            ELSIF previous->field IS DISTINCT FROM value
+                  AND current_doc->field IS DISTINCT FROM value THEN
+                -- Edited on both ends: the newest edit wins. Queue IDs are edit
+                -- times, so both databases compare the same two numbers and agree.
+                IF current_doc->field IS NOT DISTINCT FROM previous->field
+                   OR task > COALESCE((
+                        SELECT max(q.id) FROM public.task_queue q
+                        WHERE q.m_id = manager AND q.p_id = branch
+                          AND q.collection = 'POS_settings' AND q.doc_id = change->>'document_id'
+                          AND q.data ? field
+                          AND q.data->field IS DISTINCT FROM q.old_data->field
+                   ), 0) THEN
+                    saved := jsonb_set(saved, ARRAY[field], value);
+                END IF;
             END IF;
         END LOOP;
     ELSIF current_doc IS NOT DISTINCT FROM incoming
