@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import logging
 import base64
 import io
@@ -752,10 +753,83 @@ class SyncQueueRequest(BaseModel):
     watermark_only: bool = False
     limit: int | None = None
 
+# ------------------- Control panel status -------------------
+# Lets the control panel see each branch. It never delays or fails a sync request.
+
+_branch_seen: Dict[tuple, float] = {}
+
+
+def record_branch_seen(manager_id: str, branch_id: str, cursor: int):
+    """The branch's main device asks for changes after the last one it finished."""
+    key, now = (manager_id, branch_id), time.monotonic()
+    if now - _branch_seen.get(key, float("-inf")) < 20:
+        return
+    if len(_branch_seen) > 10000:
+        _branch_seen.clear()
+    _branch_seen[key] = now
+    try:
+        with closing(psycopg2.connect(**DB_CONFIG, connect_timeout=5)) as conn:
+            with conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '3s'")
+                cur.execute(
+                    """
+                    INSERT INTO panel_branch_status (branch_id, manager_id, download_cursor, last_seen)
+                    SELECT id, %(manager)s, %(cursor)s, now() FROM "PointOfSales"
+                    WHERE id = %(branch)s
+                      AND COALESCE(NULLIF(data->>'posAdminManagerId', ''), data->>'m_id') = %(manager)s
+                    ON CONFLICT (branch_id) DO UPDATE SET manager_id = EXCLUDED.manager_id,
+                        download_cursor = EXCLUDED.download_cursor, last_seen = EXCLUDED.last_seen
+                    """,
+                    {"manager": manager_id, "branch": branch_id, "cursor": cursor},
+                )
+    except Exception as e:
+        logger.warning("branch status was not recorded: %s", e)
+
+
+class BranchStall(BaseModel):
+    id: int
+    reason: str = Field(default="", max_length=500)
+
+
+class BranchReport(BaseModel):
+    m_id: str = Field(min_length=1, max_length=100)
+    p_id: str = Field(min_length=1, max_length=100)
+    waiting: int = 0
+    stalls: List[BranchStall] = Field(default_factory=list, max_length=20)
+    stopped_since: Optional[int] = None
+    stopped_reason: Optional[str] = Field(default=None, max_length=500)
+    active: bool = True
+    valid_to: Optional[int] = None
+    subscription_updated_at: Optional[int] = None
+
+
+@app.post("/api/branch_report")
+def branch_report(report: BranchReport):
+    with closing(psycopg2.connect(**DB_CONFIG)) as conn:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO panel_branch_status (branch_id, manager_id, report, reported_at)
+                SELECT id, %(manager)s, %(report)s, now() FROM "PointOfSales"
+                WHERE id = %(branch)s
+                  AND COALESCE(NULLIF(data->>'posAdminManagerId', ''), data->>'m_id') = %(manager)s
+                ON CONFLICT (branch_id) DO UPDATE SET manager_id = EXCLUDED.manager_id,
+                    report = EXCLUDED.report, reported_at = EXCLUDED.reported_at
+                """,
+                {"manager": report.m_id, "branch": report.p_id, "report": Json(report.dict())},
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Unknown branch")
+    return {"success": True}
+
+
 @app.post("/api/sync_queue")
-async def sync_queue(request: SyncQueueRequest):
+async def sync_queue(request: SyncQueueRequest, background_tasks: BackgroundTasks):
     if request.limit is not None and not 1 <= request.limit <= 500:
         raise HTTPException(status_code=422, detail="limit must be between 1 and 500")
+    # A single row is a retry of an older change, not the branch's position.
+    if request.id is not None and request.limit != 1 and not request.watermark_only:
+        background_tasks.add_task(record_branch_seen, request.m_id, request.p_id, request.id)
     try:
         with get_connection() as conn:
             with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
