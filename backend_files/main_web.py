@@ -1067,6 +1067,7 @@ class InvoiceDataModel(BaseModel):
     tableId: str = ""
     tableName: str = ""
     talabatCareemCode: str = ""
+    loyaltyRedeem: Optional[int] = None
     deliveryMethodName: str = ""
     deliveryMethodId: str = ""
     bookedByEmpName: str = ""
@@ -1420,6 +1421,10 @@ async def create_invoice(request: CreateInvoiceRequest, _user: dict = Depends(ge
             with conn, conn.cursor() as cur:
                 if not request.from_sync:
                     cur.execute("SELECT set_config('magic_pos.warehouse_capture', 'on', true)")
+                    refusal = _loyalty_refusal(cur, request.invoice_data.dict(), request.items_data,
+                                               request.user_info.pointOfSaleId)
+                    if refusal:
+                        return {"success": False, "message": refusal}
                 cur.execute("""
                     SELECT create_invoice(
                         %s::jsonb,
@@ -1474,7 +1479,8 @@ def create_split_invoice(request: SplitInvoiceRequest, background_tasks: Backgro
     allowed = {"1", "4", "8", "9"} if request.single_payment else {"1", "8", "9"}
     if (not types or not types <= allowed or (request.single_payment and len(types) != 1) or
             len(types) != len(request.payments) or
-            any(payment.amount_mills <= 0 for payment in request.payments) or
+            any(payment.amount_mills < 0 or (payment.amount_mills == 0 and not request.single_payment)
+                for payment in request.payments) or
             sum(payment.amount_mills for payment in request.payments) != request.total_mills):
         raise HTTPException(status_code=422, detail="مبالغ الدفع غير صالحة.")
 
@@ -1490,6 +1496,8 @@ def create_split_invoice(request: SplitInvoiceRequest, background_tasks: Backgro
 
     key = f"{branch}:{operation_id}"
     fingerprint_data = request.dict()
+    if request.invoice_data.loyaltyRedeem is None:
+        fingerprint_data["invoice_data"].pop("loyaltyRedeem")
     if before is None:
         for field in ("table_before", "table_after", "single_payment"):
             fingerprint_data.pop(field)
@@ -1548,6 +1556,10 @@ def create_split_invoice(request: SplitInvoiceRequest, background_tasks: Backgro
                             ('on' if first and not request.from_sync else 'off',))
                 cur.execute("SELECT set_config('magic_pos.warehouse_tender_copy', %s, true)",
                             ('off' if first else 'on',))
+                if first and not request.from_sync:
+                    refusal = _loyalty_refusal(cur, invoice, request.items_data, branch)
+                    if refusal:
+                        raise HTTPException(status_code=409, detail=refusal)
                 if request.single_payment and request.invoice_data.id:
                     cur.execute(
                         "SELECT update_invoice(%s::jsonb, %s::jsonb, %s::jsonb, %s, %s)",
@@ -1627,6 +1639,10 @@ async def update_invoice(request: CreateInvoiceRequest, _user: dict = Depends(ge
             with conn, conn.cursor() as cur:
                 if not request.from_sync:
                     cur.execute("SELECT set_config('magic_pos.warehouse_capture', 'on', true)")
+                    refusal = _loyalty_refusal(cur, request.invoice_data.dict(), request.items_data,
+                                               request.user_info.pointOfSaleId)
+                    if refusal:
+                        return {"success": False, "message": refusal}
                 cur.execute("""
                     SELECT update_invoice(
                         %s::jsonb,
@@ -4140,6 +4156,43 @@ class ReturnLookup(BaseModel):
     invoice_id: str = ""
 
 
+class LoyaltyLookup(BaseModel):
+    manager_id: str
+    branch_id: str
+    user_id: str
+    customer_id: str
+
+
+def _loyalty_refusal(cur, invoice, items, branch_id):
+    """Hand the points spent on an invoice to its trigger. Returns why they are refused."""
+    points = invoice.get("loyaltyRedeem")
+    cur.execute("SELECT set_config('magic_pos.loyalty_redeem', %s, true)",
+                ("" if points is None else str(points),))
+    if not points:
+        return None
+    invoice = {**invoice, "cartItems": [item.dict() for item in items]}
+    cur.execute("SELECT public.loyalty_refusal(%s, %s::jsonb, %s)", (branch_id, Json(invoice), points))
+    return cur.fetchone()[0]
+
+
+def _loyalty_customer(cur, request):
+    """Rules of the branch, and the customer's points from their invoices."""
+    cur.execute("SELECT public.loyalty_settings(%s)", (request.branch_id,))
+    settings = cur.fetchone()[0]
+    cur.execute(
+        """SELECT invoice_id, bill_no, at, kind, earned, redeemed, balance
+           FROM public.loyalty_history(%s, %s)""",
+        (request.branch_id, request.customer_id),
+    )
+    columns = ("invoiceId", "billNo", "date", "kind", "earned", "redeemed", "balance")
+    history = [
+        {name: int(value) if isinstance(value, Decimal) else value for name, value in zip(columns, row)}
+        for row in cur.fetchall()
+    ]
+    return {"settings": settings, "balance": history[-1]["balance"] if history else 0,
+            "history": history[-100:][::-1]}
+
+
 class ReturnRequest(BaseModel):
     operation_id: str
     manager_id: str
@@ -4442,6 +4495,16 @@ def install_warehouse_transfer(app, get_connection, ensure_table, notify_websock
                 {"docId": document_id, "type": "update" if old else "set", "data": data},
             )
         return {"success": True, **record}
+
+    @app.post("/api/warehouse/loyalty_customer")
+    def loyalty_customer(request: LoyaltyLookup, principal=principal_dependency):
+        check_scope(request, principal)
+        with get_connection() as conn:
+            conn.autocommit = False
+            with conn, conn.cursor() as cur:
+                for collection in ("CashInvoices", "POS_settings", "UsersPermissions"):
+                    ensure_table(cur, collection)
+                return {"success": True, **_loyalty_customer(cur, request)}
 
     @app.post("/api/warehouse/return_lookup")
     def return_lookup(request: ReturnLookup, principal=principal_dependency):
