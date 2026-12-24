@@ -631,7 +631,13 @@ async def security_headers(request: Request, call_next):
 @app.get("/", response_class=HTMLResponse)
 def page():
     nonce = secrets.token_urlsafe(16)
-    html = (HERE / "index.html").read_text(encoding="utf-8").replace("__NONCE__", nonce)
+    html = (HERE / "index.html").read_text(encoding="utf-8")
+    if "__NONCE__" not in html:
+        # The Flutter build was unpacked over this page's file.
+        return HTMLResponse('<!DOCTYPE html><html lang="ar" dir="rtl"><meta charset="utf-8">'
+                            '<p>ملف index.html اللي جنب main_panel.py مش ملف اللوحة. '
+                            'انسخ ملف اللوحة مكانه.</p></html>', status_code=503)
+    html = html.replace("__NONCE__", nonce)
     return HTMLResponse(html, headers={"Content-Security-Policy":
         f"default-src 'none'; connect-src 'self'; style-src 'nonce-{nonce}'; "
         f"script-src 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"})
@@ -652,12 +658,21 @@ class FlutterFiles(StaticFiles):
         return response
 
 
-if FLUTTER_BUILD.is_dir():
+if (FLUTTER_BUILD / "main.dart.js").is_file():
     @app.get("/app")
     def flutter_app():
         return RedirectResponse("/app/")
 
     app.mount("/app", FlutterFiles(directory=FLUTTER_BUILD, html=True))
+else:
+    # The project's own web folder has no compiled files and would open a blank page.
+    @app.get("/app")
+    @app.get("/app/")
+    def flutter_missing():
+        return HTMLResponse('<!DOCTYPE html><html lang="ar" dir="rtl"><meta charset="utf-8">'
+                            '<p>نسخة Flutter المبنية مش موجودة. فك panel-web.zip جنب main_panel.py '
+                            'بحيث يكون الملف web/main.dart.js موجود، وأعد تشغيل اللوحة.</p></html>',
+                            status_code=503)
 
 
 @app.exception_handler(psycopg2.errors.UndefinedTable)
