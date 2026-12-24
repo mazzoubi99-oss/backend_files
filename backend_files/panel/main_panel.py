@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import logging
+import mimetypes
 import secrets
 import sys
 import threading
@@ -20,7 +21,8 @@ from typing import Literal, Optional
 
 import psycopg2
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from psycopg2 import extras
 from pydantic import BaseModel, Field
 
@@ -28,6 +30,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("panel")
 
 HERE = Path(__file__).resolve().parent
+FLUTTER_BUILD = HERE / "web"  # The build of panel_app, served at /app/.
 CONFIG_PATH = HERE / "panel_config.json"
 PORT = 9603
 JORDAN = timezone(timedelta(hours=3))
@@ -632,6 +635,29 @@ def page():
     return HTMLResponse(html, headers={"Content-Security-Policy":
         f"default-src 'none'; connect-src 'self'; style-src 'nonce-{nonce}'; "
         f"script-src 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"})
+
+
+# Windows may register .js as plain text, which browsers refuse to run.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("application/wasm", ".wasm")
+
+
+class FlutterFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; "
+            "frame-ancestors 'none'; base-uri 'self'; form-action 'none'")
+        return response
+
+
+if FLUTTER_BUILD.is_dir():
+    @app.get("/app")
+    def flutter_app():
+        return RedirectResponse("/app/")
+
+    app.mount("/app", FlutterFiles(directory=FLUTTER_BUILD, html=True))
 
 
 @app.exception_handler(psycopg2.errors.UndefinedTable)

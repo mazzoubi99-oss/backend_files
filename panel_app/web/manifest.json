@@ -1,0 +1,9 @@
+{
+  "name": "لوحة تحكم المتاجر",
+  "short_name": "لوحة المتاجر",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#F3F5F4",
+  "theme_color": "#0F6B52",
+  "icons": [{"src": "favicon.png", "sizes": "16x16", "type": "image/png"}]
+}
