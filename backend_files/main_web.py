@@ -146,6 +146,27 @@ def authenticate_user(username: str, password: str, pos_manager_id: str) -> Opti
         logger.error(f"authenticate_user error: {e}")
         return None
 
+def require_active_store(manager_id: str):
+    """يمنع الدخول لمتجر أوقفته لوحة التحكم أو انتهى اشتراكه منها."""
+    if not manager_id:
+        return
+    with closing(get_connection()) as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('\"Users\"')")
+        if cur.fetchone()[0] is None:
+            return
+        cur.execute('SELECT data FROM "Users" WHERE id = %s', (manager_id,))
+        row = cur.fetchone()
+    store = (row[0] if row else None) or {}
+    # المتاجر اللي ما انضبط اشتراكها من اللوحة بتضل مثل ما كانت
+    if not store.get("subscriptionUpdatedAt"):
+        return
+    if store.get("active") is False:
+        raise HTTPException(status_code=403, detail="المتجر موقوف. تواصل مع الدعم الفني.")
+    valid_to = store.get("validToDate")
+    if isinstance(valid_to, (int, float)) and valid_to != 111 and valid_to < datetime.now().timestamp() * 1000:
+        raise HTTPException(status_code=403, detail="اشتراك المتجر منتهي. تواصل مع الدعم الفني.")
+
+
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ) -> dict:
@@ -187,6 +208,7 @@ async def login(request: LoginRequest):
     user = authenticate_user(request.username, request.password, request.pos_manager_id)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid username or password")
+    require_active_store(request.pos_manager_id)
 
     # ===== REFRESH TOKEN ===== payload موحد للتوكينين
     token_payload = {
@@ -216,6 +238,7 @@ async def refresh_token_endpoint(request: RefreshRequest):
     payload = decode_token(request.refresh_token, token_type="refresh")
     if not payload:
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
+    require_active_store(payload.get("m_id", ""))
 
     # ابني payload نظيف (بدون exp/iat/type/jti)
     new_payload = {

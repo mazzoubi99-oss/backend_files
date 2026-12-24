@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>لوحة تحكم المتاجر</title>
+<style nonce="__NONCE__">
+:root {
+  color-scheme: light dark;
+  --bg: #f3f5f4; --surface: #fff; --ink: #17211d; --muted: #5d6b65; --line: #dbe1de;
+  --accent: #0f6b52; --on-accent: #fff;
+  --ok: #17734f; --warn: #8a5a00; --bad: #b3261e; --idle: #5d6b65;
+  --ok-bg: #e2f3ea; --warn-bg: #fbf0d6; --bad-bg: #fbe6e4; --idle-bg: #eaeeec;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111715; --surface: #1a221f; --ink: #e8eeeb; --muted: #9daca6; --line: #2d3834;
+    --accent: #58c39d; --on-accent: #08201a;
+    --ok: #74d3a5; --warn: #eabf67; --bad: #ff9d94; --idle: #a6b4ae;
+    --ok-bg: #173326; --warn-bg: #362b12; --bad-bg: #41201d; --idle-bg: #27302d;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.6 Cairo, "Segoe UI", Tahoma, sans-serif; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 7px 14px; }
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+header { background: var(--surface); border-bottom: 1px solid var(--line); }
+.bar { max-width: 1160px; margin: auto; padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.bar h1 { font-size: 19px; margin: 0; margin-inline-end: auto; }
+main { max-width: 1160px; margin: auto; padding: 20px; }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.filters input { flex: 1 1 220px; }
+.filters button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 600; }
+.filters b { font-variant-numeric: tabular-nums; margin-inline-start: 5px; }
+input, select { width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 11px; }
+.store { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; margin-bottom: 14px; overflow: hidden; }
+.store > .head { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; padding: 14px 18px; }
+.store h2 { font-size: 17px; margin: 0; }
+.store .head > .who { margin-inline-end: auto; min-width: 0; }
+.branch { display: grid; grid-template-columns: minmax(150px, 1.5fr) 130px repeat(4, minmax(110px, 1fr)); gap: 4px 14px; padding: 11px 18px; border-top: 1px solid var(--line); align-items: center; }
+.branch .label { display: block; color: var(--muted); font-size: 12px; }
+.branch .wide { grid-column: 1 / -1; }
+.branch .problems { grid-column: 1 / -1; background: var(--bad-bg); border-radius: 8px; padding: 9px 13px; margin: 5px 0 2px; }
+.problems div { overflow-wrap: anywhere; }
+.num { font-variant-numeric: tabular-nums; }
+.tag { display: inline-block; border-radius: 999px; padding: 1px 11px; font-size: 13px; font-weight: 600; white-space: nowrap; background: var(--idle-bg); color: var(--idle); }
+.tag.ok { background: var(--ok-bg); color: var(--ok); }
+.tag.warn { background: var(--warn-bg); color: var(--warn); }
+.tag.bad { background: var(--bad-bg); color: var(--bad); }
+.empty { text-align: center; padding: 50px 20px; color: var(--muted); }
+.notice { background: var(--bad-bg); color: var(--bad); border-radius: 8px; padding: 9px 13px; margin-bottom: 14px; }
+dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--ink); width: min(540px, calc(100vw - 28px)); padding: 22px; }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+dialog h2 { margin: 0 0 14px; font-size: 18px; }
+form { display: grid; gap: 13px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
+label.field > span { display: block; font-size: 13px; color: var(--muted); margin-bottom: 3px; }
+label.check { display: flex; gap: 9px; align-items: baseline; }
+label.check input { width: auto; }
+.actions { display: flex; gap: 9px; justify-content: flex-end; margin-top: 4px; }
+.error { color: var(--bad); }
+#login { max-width: 350px; margin: 14vh auto 0; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 26px; }
+#login h1 { font-size: 19px; margin: 0 0 16px; }
+.log { display: grid; gap: 9px; max-height: 60vh; overflow: auto; }
+.log > div { border-bottom: 1px solid var(--line); padding-bottom: 9px; }
+.wide-dialog { width: min(980px, calc(100vw - 28px)); }
+.wide-dialog h3 { margin: 22px 0 8px; font-size: 16px; } .wide-dialog h4 { margin: 14px 0 4px; font-size: 14px; color: var(--muted); }
+.line { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.line > :first-child { margin-inline-end: auto; }
+.days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; text-align: center; }
+.table { overflow-x: auto; } table { width: 100%; border-collapse: collapse; } th, td { text-align: start; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; } th { color: var(--muted); font-size: 12px; font-weight: 400; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 7px 18px; margin: 0 0 14px; }
+dt { color: var(--muted); } dd { margin: 0; font-weight: 600; user-select: all; overflow-wrap: anywhere; }
+@media (max-width: 820px) {
+  .branch { grid-template-columns: 1fr 1fr; }
+  .two { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<section id="login" hidden>
+  <h1>لوحة تحكم المتاجر</h1>
+  <form id="login-form">
+    <label class="field"><span>كلمة المرور</span><input name="password" type="password" autocomplete="current-password" required></label>
+    <div class="error" role="alert"></div>
+    <button class="primary">دخول</button>
+  </form>
+</section>
+
+<div id="panel" hidden>
+  <header><div class="bar">
+    <h1>لوحة تحكم المتاجر</h1>
+    <span id="updated" class="muted small"></span>
+    <button id="open-log">سجل العمليات</button>
+    <button id="logout">خروج</button>
+    <button id="open-create" class="primary">متجر جديد</button>
+  </div></header>
+  <main>
+    <div id="notice" class="notice" role="alert" hidden></div>
+    <div class="filters" id="filters">
+      <input id="search" type="search" placeholder="ابحث باسم المتجر أو الفرع أو الهاتف" aria-label="بحث">
+    </div>
+    <div id="stores"></div>
+  </main>
+</div>
+
+<dialog id="create">
+  <h2>متجر جديد</h2>
+  <form>
+    <div class="two">
+      <label class="field"><span>اسم المتجر</span><input name="name" maxlength="120" required></label>
+      <label class="field"><span>اسم الفرع الأول</span><input name="branch" maxlength="120" required></label>
+      <label class="field"><span>نوع المتجر</span><select name="type">
+        <option value="1">مطعم</option><option value="2">متجر</option><option value="apparel">ملابس وأحذية</option>
+      </select></label>
+      <label class="field"><span>الهاتف</span><input name="phone" maxlength="40" inputmode="tel" dir="ltr"></label>
+      <label class="field"><span>اسم المستخدم الأول</span><input name="username" maxlength="60" value="admin" dir="ltr" autocomplete="off" required></label>
+      <label class="field"><span>كلمة المرور</span><input name="password" minlength="6" maxlength="60" dir="ltr" autocomplete="off" required></label>
+    </div>
+    <label class="field"><span>إيميل أو معرّف للدخول (اختياري، بدونه بنعطيك رقم)</span><input name="email" maxlength="120" dir="ltr" autocomplete="off"></label>
+    <label class="check"><input name="admin" type="checkbox"><span>المستخدم الأول مدير (بيفتح لوحة الإدارة بدل الكاشير)</span></label>
+    <label class="field"><span>الاشتراك</span><select name="term"><option value="date">لتاريخ محدد</option><option value="open">مفتوح بدون نهاية</option></select></label>
+    <label class="field" data-date><span>آخر يوم بالاشتراك</span><input name="valid_to" type="date" required></label>
+    <div class="error" role="alert"></div>
+    <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary">إنشاء المتجر</button></div>
+  </form>
+</dialog>
+
+<dialog id="created">
+  <h2>تم إنشاء المتجر</h2>
+  <dl></dl>
+  <p class="small muted">على جهاز المتجر الرئيسي: اختار الإعداد من الأونلاين، ادخل معرّف المدير، وبعدها اسم المستخدم وكلمة المرور.</p>
+  <div class="actions"><button class="primary" data-close>تم</button></div>
+</dialog>
+
+<dialog id="subscription">
+  <h2></h2>
+  <form>
+    <label class="field"><span>حالة المتجر</span><select name="active"><option value="1">فعّال</option><option value="0">موقوف</option></select></label>
+    <label class="field"><span>الاشتراك</span><select name="term"><option value="date">لتاريخ محدد</option><option value="open">مفتوح بدون نهاية</option></select></label>
+    <label class="field" data-date><span>آخر يوم بالاشتراك</span><input name="valid_to" type="date" required></label>
+    <p class="small muted">بيوصل لتطبيق الكاشير لما يكون متصل بالإنترنت، وبيتطبق عند تسجيل الدخول التالي. ما بيقطع كاشير شغّال.</p>
+    <div class="error" role="alert"></div>
+    <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary">حفظ</button></div>
+  </form>
+</dialog>
+
+<dialog id="details" class="wide-dialog"><h2></h2><div class="error" role="alert"></div><div class="body"></div><div class="actions"><button data-close>إغلاق</button></div></dialog>
+
+<dialog id="branch"><h2>تعديل الفرع</h2><form>
+  <label class="field"><span>اسم الفرع</span><input name="name" maxlength="120" required></label>
+  <label class="field"><span>الهاتف</span><input name="phone" maxlength="40" dir="ltr"></label>
+  <label class="field"><span>نوع المتجر</span><select name="type"><option value="1">مطعم</option><option value="2">متجر</option><option value="apparel">ملابس وأحذية</option></select></label>
+  <div class="error" role="alert"></div>
+  <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary">حفظ</button></div>
+</form></dialog>
+
+<dialog id="password"><h2></h2><form>
+  <label class="field"><span>كلمة المرور الجديدة</span><input name="password" minlength="6" maxlength="60" dir="ltr" autocomplete="off" required></label>
+  <div class="error" role="alert"></div>
+  <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary">حفظ</button></div>
+</form></dialog>
+
+<dialog id="confirm"><h2></h2><p></p><form><div class="error" role="alert"></div>
+  <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary">تنفيذ</button></div></form></dialog>
+
+<dialog id="log"><h2>سجل العمليات</h2><div class="log"></div><div class="actions"><button data-close>إغلاق</button></div></dialog>
+
+<script nonce="__NONCE__">
+'use strict';
+const $ = (selector, root = document) => root.querySelector(selector);
+const OPEN_ENDED = 111, DAY = 86400000;
+const zone = {timeZone: 'Asia/Amman'};
+const STATES = {
+  problem: ['حركات عالقة', 'bad'], late: ['متأخر', 'warn'], offline: ['غير متصل', 'warn'],
+  ok: ['المزامنة سليمة', 'ok'], unknown: ['ما وصل منه شي بعد', ''],
+};
+const SUBSCRIPTIONS = {active: ['فعّال', 'ok'], suspended: ['موقوف', 'bad'], expired: ['منتهي', 'bad']};
+const TYPES = {1: 'مطعم', 2: 'متجر', apparel: 'ملابس وأحذية'};
+const FILTERS = {
+  all: ['الكل', () => true],
+  problem: ['حركات عالقة', store => store.branches.some(b => b.state === 'problem')],
+  late: ['متأخر', store => store.branches.some(b => b.state === 'late')],
+  offline: ['غير متصل', store => store.branches.some(b => b.state === 'offline')],
+  stopped: ['موقوف أو منتهي', store => store.subscription !== 'active'],
+};
+let stores = [], now = Date.now(), filter = 'all', timer;
+
+// Store data only ever becomes text, never markup.
+function el(tag, className, ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children.filter(child => child !== null && child !== undefined));
+  return node;
+}
+const tag = ([text, tone]) => el('span', 'tag ' + tone, text);
+
+function day(ms) { return new Date(ms).toLocaleDateString('en-CA', zone); }
+function moment(ms) {
+  return day(ms) + ' ' + new Date(ms).toLocaleTimeString('en-GB', {...zone, hour: '2-digit', minute: '2-digit'});
+}
+function ago(ms) {
+  if (!ms) return 'لا يوجد';
+  const minutes = Math.floor((now - ms) / 60000);
+  if (minutes < 2) return 'الآن';
+  if (minutes < 60) return `قبل ${minutes} دقيقة`;
+  if (minutes < 48 * 60) return `قبل ${Math.floor(minutes / 60)} ساعة`;
+  return day(ms);
+}
+const term = value => value === OPEN_ENDED || !value ? 'مفتوح' : 'لغاية ' + day(value);
+
+async function api(path, body) {
+  const response = await fetch(path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: {'X-Panel': '1', 'Content-Type': 'application/json'},
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (response.status === 401 && path !== '/api/login') showLogin();
+  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'تأكد من البيانات وجرّب مرة ثانية');
+  return data;
+}
+
+function showLogin() {
+  clearInterval(timer);
+  document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+  $('#panel').hidden = true;
+  $('#login').hidden = false;
+  $('#login input').focus();
+}
+
+async function refresh() {
+  try {
+    const data = await api('/api/stores');
+    stores = data.stores; now = data.now;
+    $('#notice').hidden = true;
+    $('#updated').textContent = 'آخر تحديث ' + moment(now).slice(11);
+    $('#login').hidden = true; $('#panel').hidden = false;
+    render();
+  } catch (error) {
+    if (!$('#login').hidden) return;
+    $('#panel').hidden = false;
+    $('#notice').textContent = 'تعذّر تحديث البيانات: ' + error.message;
+    $('#notice').hidden = false;
+  }
+}
+function start() { clearInterval(timer); timer = setInterval(refresh, 30000); return refresh(); }
+
+function cell(label, value) { return el('div', 'num', el('span', 'label', label), value); }
+
+function branchRow(branch, store) {
+  const row = el('div', 'branch',
+    el('div', '', el('strong', '', branch.name || branch.id), el('span', 'label', TYPES[branch.type] || 'النوع غير محدد')),
+    el('div', '', tag(STATES[branch.state])),
+    cell('آخر اتصال', ago(branch.last_seen)),
+    cell('آخر فاتورة على الكلاود', ago(branch.last_invoice)),
+    cell('فواتير اليوم', String(branch.invoices_today)),
+    cell('بانتظار الإرسال / التنزيل', `${branch.waiting_upload} / ${branch.waiting_download >= 5000 ? '+5000' : branch.waiting_download}`));
+  if (branch.problems.length) {
+    row.append(el('div', 'problems small', ...branch.problems.map(problem =>
+      el('div', '', problem.at ? moment(problem.at) + ' · ' : '', problem.text))));
+  }
+  if (branch.device && store.set_at && (branch.device.applied_at || 0) < store.set_at) {
+    row.append(el('div', 'wide small muted', 'آخر تعديل على الاشتراك لسا ما وصل جهاز هالفرع.'));
+  }
+  return row;
+}
+
+function storeCard(store) {
+  // A store the panel never touched follows the date saved on its own devices.
+  const device = store.branches.map(branch => branch.device).find(Boolean);
+  const shown = store.set_at ? {state: store.subscription, valid_to: store.valid_to} : device;
+  const manage = el('button', '', 'الاشتراك والإيقاف');
+  manage.addEventListener('click', () => openSubscription(store, shown));
+  const details = el('button', '', 'التفاصيل والإصلاح');
+  details.addEventListener('click', () => openDetails(store));
+  const contact = [store.phone, 'المعرّف ' + (store.email || store.id)].filter(Boolean).join(' · ');
+  return el('section', 'store',
+    el('div', 'head',
+      el('div', 'who', el('h2', '', store.name || store.id), el('span', 'small muted', contact)),
+      shown ? tag(SUBSCRIPTIONS[shown.state]) : tag(['الاشتراك غير مضبوط من اللوحة', '']),
+      shown && shown.state !== 'suspended' ? el('span', 'small muted num', term(shown.valid_to)) : null,
+      details, manage),
+    ...(store.branches.length ? store.branches.map(branch => branchRow(branch, store))
+      : [el('div', 'branch muted', 'لا يوجد فروع')]));
+}
+
+function render() {
+  const bar = $('#filters');
+  bar.querySelectorAll('button').forEach(button => button.remove());
+  for (const [key, [label, match]] of Object.entries(FILTERS)) {
+    const button = el('button', '', label, el('b', '', String(stores.filter(match).length)));
+    button.setAttribute('aria-pressed', key === filter);
+    button.addEventListener('click', () => { filter = key; render(); });
+    bar.append(button);
+  }
+  const words = $('#search').value.trim().toLowerCase();
+  const visible = stores.filter(FILTERS[filter][1]).filter(store => !words ||
+    [store.name, store.phone, store.email, store.id, ...store.branches.map(b => b.name)]
+      .some(text => (text || '').toLowerCase().includes(words)));
+  $('#stores').replaceChildren(...(visible.length ? visible.map(storeCard)
+    : [el('div', 'empty', stores.length ? 'ما في متاجر مطابقة.' : 'ما في متاجر بعد. ابدأ من زر «متجر جديد».')]));
+}
+
+function bindTerm(form) {
+  const update = () => {
+    const open = form.term.value === 'open', stopped = form.active && form.active.value === '0';
+    $('[data-date]', form).hidden = open || stopped;
+    form.valid_to.disabled = open || stopped;
+    if (form.active) form.term.closest('label').hidden = stopped;
+  };
+  form.term.addEventListener('change', update);
+  if (form.active) form.active.addEventListener('change', update);
+  form.updateTerm = update;
+}
+function onSubmit(form, action) {
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = $('button.primary', form), error = $('.error', form);
+    button.disabled = true; error.textContent = '';
+    try { await action(form); } catch (problem) { error.textContent = problem.message; }
+    button.disabled = false;
+  });
+}
+
+let managed;
+function openSubscription(store, shown) {
+  managed = store;
+  const form = $('#subscription form'), current = shown || {state: 'active', valid_to: null};
+  $('#subscription h2').textContent = store.name || store.id;
+  $('.error', form).textContent = '';
+  form.active.value = current.state === 'suspended' ? '0' : '1';
+  form.term.value = current.valid_to === OPEN_ENDED ? 'open' : 'date';
+  form.valid_to.value = current.valid_to && current.valid_to !== OPEN_ENDED ? day(current.valid_to) : '';
+  form.updateTerm();
+  $('#subscription').showModal();
+}
+
+// Details of one store.
+const REPAIRS = {
+  settings: ['إنشاء الإعدادات', 'بننشئ إعدادات الفرع من آخر أرقام فواتيره، وبنبعثها لجهازه.'],
+  invoice_counter: ['تصحيح العدّاد', 'بنرفع عدّاد الفواتير لبعد آخر رقم مستخدم، وبنبعثه لجهاز الفرع.'],
+  permissions: ['إعطاء صلاحية كاشير', 'بنعطي هالموظفين صلاحية الكاشير الأساسية، وبتقدر توسّعها من التطبيق.'],
+  resend: ['إعادة إرسال البيانات', 'بنبعث بيانات الفرع والموظفين والصلاحيات من الكلاود لجهاز الفرع. أي تعديل عليها عمله الجهاز ولسا ما وصل الكلاود بينكتب فوقه. الفواتير والمخزون ما بتتأثر.'],
+};
+const INVOICE_TYPES = {1: 'مكتملة', 2: 'معلّقة', 3: 'ملغاة', 4: 'ذمم', 5: 'توصيل', 6: 'كريم', 7: 'طلبات', 8: 'فيزا', 9: 'كليك', 10: 'سفري معلّق', 11: 'مرتجع'};
+let opened, submitTo;
+const storePath = () => '/api/stores/' + encodeURIComponent(opened.id);
+
+function action(text, run) {
+  const button = el('button', 'small', text);
+  button.addEventListener('click', run);
+  return button;
+}
+function ask(dialog, title, submit, values = {}) {
+  const form = $('form', dialog);
+  form.reset(); $('.error', form).textContent = '';
+  if (title) $('h2', dialog).textContent = title;
+  for (const [key, value] of Object.entries(values)) form.elements[key].value = value;
+  submitTo = submit;
+  dialog.showModal();
+}
+function askRepair(branch, repair) {
+  $('#confirm p').textContent = REPAIRS[repair][1];
+  ask($('#confirm'), `${REPAIRS[repair][0]}: ${branch.name}`,
+    () => api(`${storePath()}/branches/${encodeURIComponent(branch.id)}/repair`, {repair}));
+}
+function branchDetails(branch) {
+  const table = el('table', 'num', el('tr', '', ...['الرقم', 'الوقت', 'الموظف', 'القيمة', 'الحالة'].map(t => el('th', '', t))),
+    ...branch.invoices.map(i => el('tr', '', ...[i.bill_no || '', i.at ? moment(i.at) : '', i.employee || '',
+      Number(i.amount || 0).toFixed(3), INVOICE_TYPES[i.type] || ''].map(t => el('td', '', t)))));
+  return [
+    el('h3', '', branch.name || branch.id),
+    el('div', 'line', el('span', 'muted', [TYPES[branch.type] || 'النوع غير محدد', branch.phone].filter(Boolean).join(' · ')),
+      action('تعديل الفرع', () => ask($('#branch'), '', form => api(`${storePath()}/branches/${encodeURIComponent(branch.id)}`,
+        {name: form.elements.name.value, phone: form.elements.phone.value, type: form.elements.type.value}),
+        {name: branch.name || '', phone: branch.phone || '', type: TYPES[branch.type] ? branch.type : '2'})),
+      action('إعادة إرسال البيانات', () => askRepair(branch, 'resend'))),
+    ...branch.checks.map(check => el('div', 'line', el('span', 'error', check.text),
+      action(REPAIRS[check.repair][0], () => askRepair(branch, check.repair)))),
+    el('h4', '', 'عدد الفواتير بآخر 7 أيام'),
+    el('div', 'days num', ...branch.days.map(d => el('div', '', el('strong', '', String(d.count)), el('div', 'small muted', d.day.slice(5))))),
+    el('h4', '', 'الصناديق المفتوحة'),
+    ...(branch.sessions.length ? branch.sessions.map(s => el('div', 'line', el('span', '', s.employee || ''),
+      el('span', 'small muted num', s.since ? 'من ' + moment(s.since) : ''))) : [el('div', 'muted small', 'ما في صندوق مفتوح.')]),
+    el('h4', '', 'آخر الفواتير على الكلاود'),
+    branch.invoices.length ? el('div', 'table', table) : el('div', 'muted small', 'ما وصلت فواتير بعد.'),
+  ];
+}
+async function loadDetails() {
+  const store = opened, body = $('#details .body');
+  $('#details > .error').textContent = '';
+  try {
+    const data = await api(storePath());
+    if (opened !== store) return;
+    const names = Object.fromEntries(data.branches.map(b => [b.id, b.name]));
+    body.replaceChildren(...data.branches.flatMap(branchDetails), el('h3', '', 'الموظفين'),
+      ...data.employees.map(e => el('div', 'line',
+        el('span', '', el('strong', '', e.name || e.username || ''), el('span', 'small muted', ` ${e.username || ''} · ${names[e.branch_id] || ''}${e.admin ? ' · مدير' : ''}`)),
+        action('كلمة مرور جديدة', () => ask($('#password'), e.name || e.username, form =>
+          api(`${storePath()}/employees/${encodeURIComponent(e.id)}/password`, {password: form.elements.password.value}))))));
+  } catch (error) { if (opened === store) $('#details > .error').textContent = error.message; }
+}
+function openDetails(store) {
+  opened = store;
+  $('#details h2').textContent = store.name || store.id;
+  $('#details .body').replaceChildren('جاري التحميل...');
+  $('#details').showModal();
+  loadDetails();
+}
+
+const loginForm = $('#login-form'), createForm = $('#create form'), subscriptionForm = $('#subscription form');
+onSubmit(loginForm, async form => {
+  await api('/api/login', {password: form.password.value});
+  form.reset();
+  await start();
+});
+bindTerm(createForm); bindTerm(subscriptionForm);
+onSubmit(createForm, async form => {
+  const store = {valid_to: form.term.value === 'open' ? null : form.valid_to.value, admin: form.admin.checked};
+  for (const key of ['name', 'branch', 'type', 'phone', 'username', 'password', 'email']) store[key] = form.elements[key].value;
+  const result = await api('/api/stores', store);
+  $('#create').close();
+  $('#created dl').replaceChildren(...[['معرّف المدير', result.login], ['اسم المستخدم', result.username], ['كلمة المرور', store.password]]
+    .flatMap(([label, value]) => [el('dt', '', label), el('dd', '', value)]));
+  $('#created').showModal();
+  await refresh();
+});
+onSubmit(subscriptionForm, async form => {
+  const active = form.active.value === '1';
+  await api(`/api/stores/${encodeURIComponent(managed.id)}/subscription`,
+    {active, valid_to: !active || form.term.value === 'open' ? null : form.valid_to.value});
+  $('#subscription').close();
+  await refresh();
+});
+
+for (const id of ['branch', 'password', 'confirm']) {
+  onSubmit($(`#${id} form`), async form => {
+    await submitTo(form);
+    $('#' + id).close();
+    await Promise.all([loadDetails(), refresh()]);
+  });
+}
+
+$('#open-create').addEventListener('click', () => {
+  createForm.reset();
+  createForm.valid_to.value = day(Date.now() + 365 * DAY);
+  $('.error', createForm).textContent = '';
+  createForm.updateTerm();
+  $('#create').showModal();
+});
+$('#open-log').addEventListener('click', async () => {
+  const list = $('#log .log');
+  list.replaceChildren('جاري التحميل...');
+  $('#log').showModal();
+  try {
+    const rows = await api('/api/actions');
+    list.replaceChildren(...(rows.length ? rows.map(row => {
+      const details = row.details;
+      const text = row.action === 'create' ? `إنشاء المتجر، الفرع ${details.branch}، الاشتراك ${term(details.valid_to)}`
+        : row.action === 'repair' ? `${REPAIRS[details.repair][0]}: ${details.branch}`
+        : row.action === 'password' ? `كلمة مرور جديدة للموظف ${details.employee}`
+        : row.action === 'branch' ? `تعديل الفرع: ${details.branch}`
+        : details.active ? `تفعيل، الاشتراك ${term(details.valid_to)}` : 'إيقاف المتجر';
+      return el('div', '', el('strong', '', row.store || details.name || ''), el('div', '', text),
+        el('div', 'small muted num', moment(row.created_at)));
+    }) : ['ما في عمليات بعد.']));
+  } catch (error) { list.replaceChildren(error.message); }
+});
+$('#logout').addEventListener('click', async () => { await api('/api/logout', {}).catch(() => {}); showLogin(); });
+$('#search').addEventListener('input', render);
+document.querySelectorAll('[data-close]').forEach(button =>
+  button.addEventListener('click', () => button.closest('dialog').close()));
+start();
+</script>
+</body>
+</html>
