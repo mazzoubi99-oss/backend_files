@@ -1067,6 +1067,8 @@ class InvoiceDataModel(BaseModel):
     tableId: str = ""
     tableName: str = ""
     talabatCareemCode: str = ""
+    loyaltyRedeem: Optional[int] = None
+    loyaltyRewards: Optional[List[dict]] = None
     deliveryMethodName: str = ""
     deliveryMethodId: str = ""
     bookedByEmpName: str = ""
@@ -1420,6 +1422,10 @@ async def create_invoice(request: CreateInvoiceRequest, _user: dict = Depends(ge
             with conn, conn.cursor() as cur:
                 if not request.from_sync:
                     cur.execute("SELECT set_config('magic_pos.warehouse_capture', 'on', true)")
+                    refusal = _loyalty_refusal(cur, request.invoice_data.dict(), request.items_data,
+                                               request.user_info)
+                    if refusal:
+                        return {"success": False, "message": refusal}
                 cur.execute("""
                     SELECT create_invoice(
                         %s::jsonb,
@@ -1474,7 +1480,8 @@ def create_split_invoice(request: SplitInvoiceRequest, background_tasks: Backgro
     allowed = {"1", "4", "8", "9"} if request.single_payment else {"1", "8", "9"}
     if (not types or not types <= allowed or (request.single_payment and len(types) != 1) or
             len(types) != len(request.payments) or
-            any(payment.amount_mills <= 0 for payment in request.payments) or
+            any(payment.amount_mills < 0 or (payment.amount_mills == 0 and not request.single_payment)
+                for payment in request.payments) or
             sum(payment.amount_mills for payment in request.payments) != request.total_mills):
         raise HTTPException(status_code=422, detail="مبالغ الدفع غير صالحة.")
 
@@ -1490,6 +1497,9 @@ def create_split_invoice(request: SplitInvoiceRequest, background_tasks: Backgro
 
     key = f"{branch}:{operation_id}"
     fingerprint_data = request.dict()
+    for field in ("loyaltyRedeem", "loyaltyRewards"):
+        if fingerprint_data["invoice_data"][field] is None:
+            fingerprint_data["invoice_data"].pop(field)
     if before is None:
         for field in ("table_before", "table_after", "single_payment"):
             fingerprint_data.pop(field)
@@ -1548,6 +1558,10 @@ def create_split_invoice(request: SplitInvoiceRequest, background_tasks: Backgro
                             ('on' if first and not request.from_sync else 'off',))
                 cur.execute("SELECT set_config('magic_pos.warehouse_tender_copy', %s, true)",
                             ('off' if first else 'on',))
+                if first and not request.from_sync:
+                    refusal = _loyalty_refusal(cur, invoice, request.items_data, request.user_info)
+                    if refusal:
+                        raise HTTPException(status_code=409, detail=refusal)
                 if request.single_payment and request.invoice_data.id:
                     cur.execute(
                         "SELECT update_invoice(%s::jsonb, %s::jsonb, %s::jsonb, %s, %s)",
@@ -1627,6 +1641,10 @@ async def update_invoice(request: CreateInvoiceRequest, _user: dict = Depends(ge
             with conn, conn.cursor() as cur:
                 if not request.from_sync:
                     cur.execute("SELECT set_config('magic_pos.warehouse_capture', 'on', true)")
+                    refusal = _loyalty_refusal(cur, request.invoice_data.dict(), request.items_data,
+                                               request.user_info)
+                    if refusal:
+                        return {"success": False, "message": refusal}
                 cur.execute("""
                     SELECT update_invoice(
                         %s::jsonb,
@@ -4140,6 +4158,146 @@ class ReturnLookup(BaseModel):
     invoice_id: str = ""
 
 
+class LoyaltyLookup(BaseModel):
+    manager_id: str
+    branch_id: str
+    user_id: str
+    customer_id: str
+    # The cloud's answer about the other branches, for a branch server to keep.
+    shared: Optional[dict] = None
+
+
+class LoyaltyShared(BaseModel):
+    manager_id: str
+    branch_id: str
+    user_id: str
+    # Empty asks for the store's rules alone.
+    member: str = ""
+
+
+class LoyaltyAdjustment(BaseModel):
+    operation_id: str
+    manager_id: str
+    branch_id: str
+    user_id: str
+    user_name: str = ""
+    customer_id: str
+    customer_name: str = ""
+    member: str
+    points: int
+    reason: str
+
+
+class LoyaltyReport(BaseModel):
+    manager_id: str
+    branch_id: str
+    user_id: str
+
+
+# The cloud database holds every branch of a store. A branch database does not, and
+# spends points of other branches only after asking the cloud.
+LOYALTY_ALL_BRANCHES = True
+
+
+def _loyalty_refusal(cur, invoice, items, user):
+    """Hand the points spent on an invoice to its trigger. Returns why they are refused."""
+    points = invoice.get("loyaltyRedeem")
+    if points is None:
+        cur.execute("SELECT set_config('magic_pos.loyalty_spend', '', true)")
+        return None
+    invoice = {**invoice, "cartItems": [item.dict() for item in items]}
+    cur.execute(
+        "SELECT public.loyalty_refusal(%s, %s, %s::jsonb, %s, %s::jsonb, %s)",
+        (user.posManagerId, user.pointOfSaleId, Json(invoice), points,
+         Json(invoice.get("loyaltyRewards") or []), LOYALTY_ALL_BRANCHES),
+    )
+    return cur.fetchone()[0]
+
+
+def _loyalty_customer(cur, request):
+    """Rules of the store, and the customer's points in all its branches."""
+    cur.execute("SELECT public.loyalty_member(%s)", (request.customer_id,))
+    member = cur.fetchone()[0] if request.customer_id else ""
+    if request.shared and not LOYALTY_ALL_BRANCHES:
+        cur.execute("SELECT public.loyalty_import(%s, %s, %s::jsonb)",
+                    (request.manager_id, member, Json(request.shared)))
+    cur.execute("SELECT public.loyalty_settings(%s, %s)", (request.manager_id, request.branch_id))
+    settings = cur.fetchone()[0]
+    scope = (request.manager_id, request.branch_id, member)
+    cur.execute("SELECT balance, spendable, fresh FROM public.loyalty_balance(%s, %s, %s, %s)",
+                (*scope, LOYALTY_ALL_BRANCHES))
+    balance, spendable, fresh = cur.fetchone()
+    cur.execute(
+        """SELECT branch, invoice_id, bill_no, at, kind, earned, redeemed, note, balance
+           FROM public.loyalty_history(%s, %s, %s)""", scope)
+    columns = ("branch", "invoiceId", "billNo", "date", "kind", "earned", "redeemed", "note", "balance")
+    history = [
+        {name: int(value) if isinstance(value, Decimal) else value for name, value in zip(columns, row)}
+        for row in cur.fetchall()
+    ]
+    return {"settings": settings, "member": member, "balance": int(balance), "spendable": int(spendable),
+            "fresh": fresh, "allBranches": LOYALTY_ALL_BRANCHES, "history": history[-100:][::-1]}
+
+
+def _loyalty_adjust(cur, request):
+    """Add or take points by hand. Kept forever with who did it and why."""
+    _require_branch_admin(cur, request)
+    reason = request.reason.strip()
+    if (not LOYALTY_ALL_BRANCHES or not request.operation_id or not request.customer_id
+            or not request.member.strip("#") or request.points == 0 or abs(request.points) > 10_000_000):
+        raise HTTPException(status_code=422, detail="بيانات تعديل النقاط غير صالحة.")
+    if not reason:
+        raise HTTPException(status_code=422, detail="اكتب سبب تعديل النقاط.")
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"loyalty:{request.manager_id}:{request.member}",))
+    cur.execute('SELECT 1 FROM "LoyaltyAdjustments" WHERE id = %s', (request.operation_id,))
+    if cur.fetchone():
+        return
+    if request.points < 0:
+        cur.execute("SELECT balance FROM public.loyalty_balance(%s, %s, %s, true)",
+                    (request.manager_id, request.branch_id, request.member))
+        balance = cur.fetchone()[0]
+        if balance + request.points < 0:
+            raise HTTPException(status_code=409, detail=f"رصيد العميل {max(int(balance), 0)} نقطة فقط.")
+    cur.execute('INSERT INTO "LoyaltyAdjustments" (id, data) VALUES (%s, %s)', (request.operation_id, Json({
+        "id": request.operation_id, "posManagerId": request.manager_id, "posId": request.branch_id,
+        "m_id": request.manager_id, "p_id": request.branch_id,
+        "customerId": request.customer_id, "customerName": request.customer_name, "member": request.member,
+        "points": request.points, "reason": reason, "userId": request.user_id, "userName": request.user_name,
+        "date": time_ns() // 1_000_000,
+    })))
+
+
+def _loyalty_report(cur, request):
+    """What the store owes its customers in points, and every change made by hand."""
+    _require_branch_admin(cur, request)
+    if not LOYALTY_ALL_BRANCHES:
+        raise HTTPException(status_code=422, detail="التقرير متاح من السيرفر الرئيسي فقط.")
+    cur.execute("SELECT public.loyalty_settings(%s, %s)", (request.manager_id, request.branch_id))
+    settings = cur.fetchone()[0]
+    cur.execute(
+        """SELECT member, name, phone, balance, earned, redeemed, expired, last_at
+           FROM public.loyalty_report(%s, %s)""", (request.manager_id, request.branch_id))
+    columns = ("member", "name", "phone", "balance", "earned", "redeemed", "expired", "lastDate")
+    customers = [
+        {name: int(value) if isinstance(value, Decimal) else value for name, value in zip(columns, row)}
+        for row in cur.fetchall()
+    ]
+    cur.execute(
+        """SELECT data FROM "LoyaltyAdjustments" WHERE data->>'posManagerId' = %s
+           ORDER BY (data->>'date')::bigint DESC LIMIT 300""", (request.manager_id,))
+    return {
+        "settings": settings,
+        "outstanding": sum(max(row["balance"], 0) for row in customers),
+        "earned": sum(row["earned"] for row in customers),
+        "redeemed": sum(row["redeemed"] for row in customers),
+        "expired": sum(row["expired"] for row in customers),
+        "count": len(customers),
+        "customers": customers[:500],
+        "adjustments": [row[0] for row in cur.fetchall()],
+    }
+
+
 class ReturnRequest(BaseModel):
     operation_id: str
     manager_id: str
@@ -4442,6 +4600,36 @@ def install_warehouse_transfer(app, get_connection, ensure_table, notify_websock
                 {"docId": document_id, "type": "update" if old else "set", "data": data},
             )
         return {"success": True, **record}
+
+    def loyalty_action(request, principal, action):
+        check_scope(request, principal)
+        with get_connection() as conn:
+            conn.autocommit = False
+            with conn, conn.cursor() as cur:
+                for collection in ("CashInvoices", "Customers", "LoyaltyAdjustments", "POS_settings",
+                                   "PointOfSales", "UsersPermissions"):
+                    ensure_table(cur, collection)
+                return {"success": True, **(action(cur, request) or {})}
+
+    @app.post("/api/warehouse/loyalty_customer")
+    def loyalty_customer(request: LoyaltyLookup, principal=principal_dependency):
+        return loyalty_action(request, principal, _loyalty_customer)
+
+    @app.post("/api/warehouse/loyalty_shared")
+    def loyalty_shared(request: LoyaltyShared, principal=principal_dependency):
+        def export(cur, request):
+            cur.execute("SELECT public.loyalty_export(%s, %s, %s)",
+                        (request.manager_id, request.branch_id, request.member))
+            return cur.fetchone()[0]
+        return loyalty_action(request, principal, export)
+
+    @app.post("/api/warehouse/loyalty_adjust")
+    def loyalty_adjust(request: LoyaltyAdjustment, principal=principal_dependency):
+        return loyalty_action(request, principal, _loyalty_adjust)
+
+    @app.post("/api/warehouse/loyalty_report")
+    def loyalty_report(request: LoyaltyReport, principal=principal_dependency):
+        return loyalty_action(request, principal, _loyalty_report)
 
     @app.post("/api/warehouse/return_lookup")
     def return_lookup(request: ReturnLookup, principal=principal_dependency):
